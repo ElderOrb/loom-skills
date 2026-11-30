@@ -177,7 +177,7 @@ jobs:
           path: result
       - name: Publish the qualified candidate or record its failure
         env:
-          HF_TOKEN: ${{ secrets.HF_LOOM_FACTORY }}
+          HF_TOKEN: ${{ secrets.HF_UPLIFT_PUBLISH || secrets.HF_LOOM_FACTORY }}
           GH_TOKEN: ${{ github.token }}
         run: |
           python3 -m pip install huggingface_hub
