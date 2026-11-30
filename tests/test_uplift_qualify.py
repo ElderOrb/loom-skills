@@ -216,6 +216,31 @@ class QualificationTests(unittest.TestCase):
         self.assertEqual(strix["verdict"], "fail")
         self.assertIn("produced no result", strix["summary"])
 
+    def test_prepare_results_requires_the_downstream_candidate_to_match_its_report(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            args = SimpleNamespace(plan=root / "plan", artifacts=root / "downloaded", output=root / "per-device")
+            for device in uplift.DEVICES:
+                current = args.artifacts / f"uplift-device-{device}"
+                request = {"baseline_repo": "loom-fun/Example", "staging_parent": None, "device": device}
+                uplift.write(args.plan / device / "request.json", request)
+                package = current / "package"
+                (package / "program").mkdir(parents=True)
+                (package / "program/llm.loom").write_bytes(b"program\n")
+                uplift.write(current / "qualification.json", {**request, "verdict": "pass",
+                    "candidate_package_sha256": uplift.package_sha256(package),
+                    "candidate_programs_sha256": uplift.card_lib.programs_sha256(package)})
+                if device == "radeon-r9700":
+                    (package / "program/llm.loom").unlink()
+            self.assertEqual(uplift.cmd_prepare_results(args), 0)
+            radeon = uplift.load(args.output / "radeon-r9700/qualification.json")
+            strix = uplift.load(args.output / "strix-halo/qualification.json")
+            self.assertEqual(strix["verdict"], "pass")
+            self.assertTrue((args.output / "strix-halo/package/program/llm.loom").is_file())
+            self.assertEqual(radeon["verdict"], "fail")
+            self.assertIsNone(radeon["candidate_package_sha256"])
+            self.assertFalse((args.output / "radeon-r9700/package").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

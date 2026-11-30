@@ -458,7 +458,7 @@ def cmd_plan(args):
         except (KeyError, OSError, TypeError, ValueError, SystemExit) as error:
             record_plan_failure(device_request, output, error)
         else:
-            matrix.append({"device": device, "labels": card_lib.registry.device(device)["runner"]["labels"],
+            matrix.append({"device": device, "labels": json.dumps(card_lib.registry.device(device)["runner"]["labels"]),
                            "needs_bundle": needs_bundle})
     if args.device:
         return int(not matrix)
