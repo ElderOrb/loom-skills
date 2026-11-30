@@ -1,6 +1,6 @@
 ---
 name: loom-migrate
-description: Migrates the loom-skills kit, fleet of model cards and skills to a new hrx-loom SDK release - research the release, apply the version entry's mechanical steps (IR renames, program ABI, card schema, install/pin), prove the fleet parses and links under the new SDK, A/B the old cards against the new packages on DevLab, publish to staging, and record simplifications and optimization opportunities. Holds one entry per adjacent SDK pair (v0.1.0 to v0.2.0 first) and sweep and rewrite scripts. Use for "new Loom SDK", "migrate to hrx-loom X", "SDK upgrade", "port the fleet to a new SDK", "my package fails to parse or load on the new SDK", or "what changed between hrx-loom versions".
+description: Migrates the loom-skills kit, fleet of model cards and skills to a new hrx-loom SDK release - research the release, apply the version entry's mechanical steps (IR renames, program ABI, card schema, install/pin), prove the fleet parses and links under the new SDK, A/B the old cards against the new packages on DevLab, publish qualifying cards directly and stage regressions, and record simplifications and optimization opportunities. Holds one entry per adjacent SDK pair (v0.1.0 to v0.2.0 first) and sweep and rewrite scripts. Use for "new Loom SDK", "migrate to hrx-loom X", "SDK upgrade", "port the fleet to a new SDK", "my package fails to parse or load on the new SDK", or "what changed between hrx-loom versions".
 ---
 
 # Migrate to a new hrx-loom SDK
@@ -24,12 +24,44 @@ script on their own tree; a campaign uses the whole procedure.
 | Request | Do |
 |---|---|
 | Migrate one package or tree I own to a newer SDK | Read `versions/<from>-to-<to>.md`, section 3a: install the new wheel, `rewrite_<from>_<to>.py`, the manual items, `sweep.py`, serve and chat. (A package the repo's kit generated: regenerate it with the kit instead) |
-| Migrate the fleet of cards | The whole procedure; run it as a campaign (`loom-fleet` `reference/campaign.md`) |
+| Uplift published cards | Run the per-model DevLab workflow in steps 5–7 for each production card. One failure does not hold the rest of the fleet. |
 | The next release is out and there is no entry for the pair | Procedure step 1 (research), write the entry from `versions/TEMPLATE.md`, then continue |
 | A package fails with `unknown op`, `unknown model field`, a publish/prepare signature error on the new SDK | Find the symptom in the entry's "Gotchas" and "Breaking changes" |
 
 Entries: [0.1.0 to 0.2.0](versions/v0.1.0-to-v0.2.0.md) and [0.2.0 to 0.3.0](versions/v0.2.0-to-v0.3.0.md). Template for the next:
 [versions/TEMPLATE.md](versions/TEMPLATE.md).
+
+## Dispatch one published card
+
+Run this from a loom-skills checkout with an authenticated GitHub CLI:
+
+```sh
+python fleet/uplift_dispatch.py MODEL_SLUG X.Y.Z
+```
+
+The wrapper resolves the current production commit and dispatches the workflow on main.
+Supply `--gufo-bundle-run RUN_ID` when the published card passed
+the logits gate. The run must have a retained `gufo-bundle` artifact. Use `--dry-run` to print the
+resolved dispatch or `--qualify-only` to collect DevLab evidence without publication.
+
+Each dispatch qualifies both Strix Halo and the Radeon AI PRO R9700. Each GPU compares the
+old and new SDK on the same runner. Publication requires both GPUs to pass on the same package.
+The result includes per-device gate outcomes and paired metric values. The publication receipt
+records the destination commit and issue when applicable.
+An unsuccessful build can leave only failure evidence on staging because there is no usable candidate package.
+
+Configure the Actions secret `HF_UPLIFT_PUBLISH` with permission to update and tag production
+models and create and update staging models. Only the publication job uses this credential.
+The fallback `HF_LOOM_FACTORY` credential may have narrower organization access. If a Hub
+permission error interrupts publication, download the combined `uplift-result` artifact and
+run `python fleet/uplift_publish.py result/qualification.json result/package --report receipt.json --execute`
+with authorized Hub and GitHub credentials. This reuses the measured result and checks the pinned
+parent before writing.
+
+After a production or staging publication, DevLab dispatches the dashboard's
+`summaries.yml` workflow on `loom-fun/loom-dev`. Set the `LOOM_DEV_ACTIONS_TOKEN`
+Actions secret in `loom-skills` to a fine-grained token scoped to `loom-dev` with
+Actions read and write permission. If dispatch fails, rerun the failed dashboard job.
 
 ## The procedure (any adjacent pair)
 
@@ -63,23 +95,9 @@ Order matters: each step's proof is the next step's precondition. Big outputs go
      by class and count (renames, ABI lines, pool/pin lines) and show that after mapping the renames back the remainder is only the
      deliberate ABI/schema lines. Anything unexplained is a bug in the migration.
    - Unit tests and `fleet/scope_lint.py --local` as for any PR (`loom-fleet` `reference/targeted-fix.md`).
-5. **GPU proof on DevLab** (never the local GPU; `loom-fleet` `reference/campaign.md` "DevLab"). Smoke first: serve, one chat, one tool
-   call, per representative (a dense small model, a hybrid/recurrent one, a vision one, and one other GPU family), with tight timeouts.
-   Then the SDK A/B: `fleet/regen.py plan --mode sdk-ab`: per model one job in which the *published old card on the old SDK* and the
-   *new package on the new SDK* run ABBA on the same runner, metrics decode / prefill / long-context / 4-stream, same gates. Per methodology rule 17 the default is cheaper: measure only the new package (Loom rows + gates), compare with the old card's stored rows, and run this ABBA job only for a model whose row moved beyond its band; llama.cpp is never re-run. The
-   ratchet: a regression over 3 % on a metric triggers one confirming rerun, then a decision with the numbers. Poll >= 120 s with one loop.
-   When the old card and llama.cpp are already measured and unchanged, `--mode sdk-loom` is the cheaper sweep: Loom only on the new SDK, deltas
-   against the old card's Loom rows, ONE targeted ABBA job only for a row outside +-3 % (`fleet/README.md` "SDK A/B"); the card then says
-   Loom and llama.cpp come from different jobs on the same runner type.
-6. **Publish to the staging org** (`loom-fleet` `reference/publish.md`): each card shows its own new-SDK measurement and the delta line
-   against the old card; publish partial progress; verify the live card (session and programs hash). Never production.
-   **Before promoting the staging cards to the production org** (owner's go-ahead), tag every production repo's current head with the
-   OUTGOING SDK version (`scripts/tag_org.py --org loom-fun --tag v<old>`), so the old card stays addressable at
-   `.../resolve/v<old>/model.json`. The card-tag rule: `loom-fleet` reference/publish.md "Card tags". The promoted (new-SDK) cards get no tag now; they are tagged
-   when they in turn move to the next SDK. The loom-skills merge commit of the promotion gets the release tag `sdkX.Y.Z-uN`
-   (`loom-fleet` reference/publish.md "Release tags").
-7. **Report the perf delta** per model and device: equal or better on a supermajority of metrics, and every regression over 3 % explained
-   (an upstream issue, or here). A result without its explanation is not reported as "fine".
+5. **Qualify one production card on DevLab.** Pin its production revision, capture the staging revision, and build the candidate from the selected kit revision on the target SDK. Run the correctness and benchmark comparisons on the same device. Keep the results with the candidate.
+6. **Publish by outcome.** A successful qualification tags the measured production revision `v<old SDK>` and sends the candidate directly to `loom-fun`. A compile failure, loss of a previously passing gate, or slowdown of **10% or more on any compared metric** routes the candidate to `loom-fun-staging` and opens a model issue under `Uplift to SDK vX.Y.Z` in loom-skills. A gate that failed on both versions is a pre-existing failure. Missing evidence cannot qualify a candidate.
+7. **Track the release** on [the uplift page](https://loom-fun.dev/uplift.html). The table names the best and worst percentage changes and gives the individual benchmark deltas. Each metric controls publication independently. Fix a failed model and rerun its qualification against production.
 8. **Simplification ledger** (`notes/simplifications.md`): what the new SDK lets us delete (a flag, a computation, a workaround). Land what
    is inside the campaign scope; list the rest with the reason. Measure a simplification that depends on behaviour (for example
    dropping an explicit tuning flag) with an A/B before claiming it.
