@@ -13,7 +13,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model", help="production model slug or loom-fun/NAME")
     parser.add_argument("sdk", help="target SDK version, e.g. 0.3.0")
-    parser.add_argument("--device", choices=("strix-halo", "radeon-r9700"), default="strix-halo")
     parser.add_argument("--gufo-bundle-run", type=int, help="run containing the bundle for the logits gate")
     parser.add_argument("--qualify-only", action="store_true", help="run DevLab without publishing")
     parser.add_argument("--dry-run", action="store_true", help="resolve the baseline and print the dispatch command")
@@ -34,7 +33,7 @@ def main():
         parser.error(f"could not resolve the exact production revision of {repo}")
     command = ["gh", "workflow", "run", "devlab-uplift.yml", "--repo", "loom-fun/loom-skills", "--ref", "main",
                "-f", f"repo={repo}", "-f", f"baseline_revision={revision}", "-f", f"candidate_sdk={args.sdk}",
-               "-f", f"device={args.device}", "-f", f"publish={str(not args.qualify_only).lower()}"]
+               "-f", f"publish={str(not args.qualify_only).lower()}"]
     if args.gufo_bundle_run:
         command.extend(["-f", f"gufo_bundle_run={args.gufo_bundle_run}"])
     print(shlex.join(command), flush=True)

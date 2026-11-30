@@ -40,6 +40,7 @@ REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
 SDK = re.compile(r"(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\Z")
 THRESHOLD = 10
 JOB = "sdk-uplift"
+DEVICES = ("strix-halo", "radeon-r9700")
 CARD_FILES = {"README.md", "info.json", "REPORT.md", ".gitattributes", "uplift.json"}
 CORE_GATES = {"compile", "golden", "compare", "sampling", "consistency", "context_admit", "functional:chat", "kernel_tests"}
 
@@ -100,7 +101,6 @@ def model_request(args):
         "baseline_sdk_selector": None,
         "candidate_sdk": args.candidate_sdk.split(":")[-1],
         "candidate_sdk_selector": args.candidate_sdk,
-        "device": args.device,
         "generator_revision": args.generator_revision,
         "staging_repo": staging_repo,
         "staging_parent": parent,
@@ -122,16 +122,15 @@ def job_document(request, model, cfg, info, lock, bundle_run=None):
     org, slug = request["baseline_repo"].split("/")
     revision = request["baseline_revision"]
     view = card_lib.gpu_view(info, gpu)
-    if not card_lib.has_results(info.get("devices", {}).get(gpu)):
-        raise ValueError(f"{slug}: the pinned card has no qualification evidence for {gpu}")
     metrics = card_lib.card_metrics(view)
     decode = metrics.get("decode", ({}, {}))[0].get("loom")
     previous = {name for name, evidence in view["gates"].items()
                 if (evidence if isinstance(evidence, str) else evidence.get("status", "")).lower() == "pass"}
-    test_logits = "logits" in previous or bool(bundle_run)
+    test_logits = "logits" in previous or bool(bundle_run and card_lib.declares_logits(model))
     if test_logits and not (bundle_run and bundle_run.isdigit()):
         raise ValueError("the pinned card passed logits; provide --gufo-bundle-run to qualify that gate")
     pinned_ref = f"{request['baseline_repo']}@{revision}"
+    facts = card_lib.package_facts({"model": model, "cfg": cfg, "lock": lock})
     args = ab_jobs.parser().parse_args([
         slug, "--device", gpu, "--old-org", org, "--old-rev", revision,
         "--new-org", org, "--new-rev", revision, "--gates", "full",
@@ -140,7 +139,7 @@ def job_document(request, model, cfg, info, lock, bundle_run=None):
     extra = {}
     if not any(entry["repo"].endswith(f"/{slug}") for entry in nightly):
         manifest = load(ROOT / "fleet/manifest.json")["models"].get(slug, {})
-        mem = view.get("memory_bytes") or info.get("memory_bytes")
+        mem = card_lib.gpu_memory(info, facts["memory_bytes"], gpu) or card_lib.GPUS[gpu]["memory_bytes"]
         if type(mem) is not int or mem < 1:
             raise ValueError(f"{slug}: the pinned card does not record its serving memory on {gpu}")
         extra[slug] = {"memory_bytes": mem, "kit": manifest.get("kit")}
@@ -159,7 +158,6 @@ def job_document(request, model, cfg, info, lock, bundle_run=None):
     request["preset"] = preset_name(model, gpu)
     request["baseline_execution"] = presets[request["preset"]]
     context = request["baseline_execution"]["context_capacity"]
-    facts = card_lib.package_facts({"model": model, "cfg": cfg, "lock": lock})
     request["expected_metrics"] = [key for key in card_lib.METRIC_KEYS if key != "spec_acceptance" and (
         metrics.get(key, ({}, {}))[0].get("loom") is not None or
         card_lib.metric_applies(key, facts.get("kind", "llm"), facts["features"], view, context)
@@ -176,6 +174,9 @@ def job_document(request, model, cfg, info, lock, bundle_run=None):
         nodraft = variant["name"].endswith("nd")
         variant.pop("cap_pool", None)
         variant.pop("context", None)
+        for key in list(variant):
+            if key.startswith("require_preset_"):
+                del variant[key]
         variant["execution"] = {"draft_depth": 0} if nodraft else {}
         if "build" in variant:
             variant["preset_execution"] = presets
@@ -327,9 +328,14 @@ def stage_package(local, out, baseline_model, baseline_lock, candidate_install, 
     generator = cfg["generator"]
     if generator["skills_commit"] != request["generator_revision"] or generator.get("dirty") or generator.get("dirty_choices"):
         raise ValueError("candidate generator provenance does not match the clean dispatched commit")
-    cfg["sdk"] = {key: candidate_install[key] for key in (
-        "hrx_loom", "source", "hrx_system_sha", "wheel_sha256"
-    ) if candidate_install.get(key)}
+    # The wheel pins the toolchain. Optional branch and commit lookups can differ
+    # between runners even when the installed wheel matches byte for byte.
+    sdk = {key: candidate_install[key] for key in ("hrx_loom", "source", "wheel_sha256")}
+    if not DIGEST.fullmatch(sdk["wheel_sha256"]):
+        raise ValueError("candidate SDK did not record the installed wheel fingerprint")
+    validate_install(generator.get("hrx_loom", {}), sdk)
+    generator["hrx_loom"] = dict(sdk)
+    cfg["sdk"] = sdk
     if baseline_lock.get("scope", "assets") != "assets":
         raise ValueError("the pinned card does not have an asset-only lock")
     out.mkdir(parents=True)
@@ -399,35 +405,101 @@ def report(request, *, runner=None, gates=None, metrics=None, package=None, memo
     }
 
 
+def read_baseline(request):
+    repo, revision = request["baseline_repo"], request["baseline_revision"]
+    cfg = pinned_card(repo, revision, "llm_config.json", allow_absent=True)
+    if cfg is None:
+        cfg = pinned_card(repo, revision, "catalog.json")
+    pin = cfg.get("sdk") or dict(sdk_pin.DEFAULT_PIN)
+    request.update(baseline_sdk=pin["hrx_loom"], baseline_sdk_selector=sdk_pin.which(pin))
+    model = pinned_card(repo, revision, "model.json")
+    if cfg.get("catalog") or not model.get("presets"):
+        raise ValueError("the pinned catalog package has no compatible LLM regeneration path")
+    info = pinned_card(repo, revision, "info.json")
+    lock = pinned_card(repo, revision, "model.json.lock")
+    return cfg, pin, model, info, lock
+
+
+def record_plan_failure(request, output, error):
+    print(f"{request['baseline_repo']} on {request['device']}: {error}", file=sys.stderr)
+    write(output / "qualification.json", report(
+        request, gates={"build": gate_row(None, "fail")}, error=str(error)
+    ))
+
+
+def plan_device(request, output, baseline, bundle_run):
+    cfg, pin, model, raw_info, lock = baseline
+    document = job_document(request, model, cfg, card_lib.normalize(raw_info), lock, bundle_run)
+    write(output / "baseline_model.json", model, sort_keys=False)
+    write(output / "baseline_info.json", raw_info)
+    write(output / "baseline_lock.json", lock)
+    write(output / "baseline_pin.json", pin)
+    write(output / "experiment.json", document)
+    write(output / "request.json", request)
+    return any(step.startswith("logits:") for step in document["jobs"][0]["steps"])
+
+
 def cmd_plan(args):
     request = model_request(args)
-    repo, revision = request["baseline_repo"], request["baseline_revision"]
+    devices = (args.device,) if args.device else DEVICES
+    matrix = []
+    baseline_error = None
     try:
-        cfg = pinned_card(repo, revision, "llm_config.json", allow_absent=True)
-        if cfg is None:
-            cfg = pinned_card(repo, revision, "catalog.json")
-        pin = cfg.get("sdk") or dict(sdk_pin.DEFAULT_PIN)
-        request.update(baseline_sdk=pin["hrx_loom"], baseline_sdk_selector=sdk_pin.which(pin))
-        model = pinned_card(repo, revision, "model.json")
-        raw_info = pinned_card(repo, revision, "info.json")
-        info = card_lib.normalize(raw_info)
-        if cfg.get("catalog") or not model.get("presets"):
-            raise ValueError("the pinned catalog package has no compatible LLM regeneration path")
-        lock = pinned_card(repo, revision, "model.json.lock")
-        document = job_document(request, model, cfg, info, lock, args.gufo_bundle_run)
-        write(args.output / "baseline_model.json", model)
-        write(args.output / "baseline_info.json", raw_info)
-        write(args.output / "baseline_lock.json", lock)
-        write(args.output / "baseline_pin.json", pin)
-        write(args.output / "experiment.json", document)
-        write(args.output / "request.json", request)
-        return 0
+        baseline = read_baseline(request)
     except (KeyError, OSError, TypeError, ValueError, SystemExit) as error:
-        print(f"{repo}: {error}", file=sys.stderr)
-        write(args.output / "qualification.json", report(
-            request, gates={"build": gate_row(None, "fail")}, error=str(error)
-        ))
-        return 1
+        baseline_error = error
+    for device in devices:
+        device_request = {**request, "device": device}
+        output = args.output if args.device else args.output / device
+        try:
+            if baseline_error is not None:
+                raise baseline_error
+            needs_bundle = plan_device(device_request, output, baseline, args.gufo_bundle_run)
+        except (KeyError, OSError, TypeError, ValueError, SystemExit) as error:
+            record_plan_failure(device_request, output, error)
+        else:
+            matrix.append({"device": device, "labels": card_lib.registry.device(device)["runner"]["labels"],
+                           "needs_bundle": needs_bundle})
+    if args.device:
+        return int(not matrix)
+    write(args.output / "matrix.json", {"include": matrix})
+    return 0
+
+
+def cmd_prepare_results(args):
+    """Collect available device reports, falling back to each device's pinned plan."""
+    for device in DEVICES:
+        measured = args.artifacts / f"uplift-device-{device}"
+        planned = args.plan / device
+        output = args.output / device
+        if (planned / "qualification.json").is_file():
+            write(output / "qualification.json", load(planned / "qualification.json"))
+            continue
+        request = load(planned / "request.json")
+        if not (measured / "qualification.json").is_file():
+            record_plan_failure(request, output, "DevLab produced no result for the pinned plan. See the device job in this run.")
+            continue
+        try:
+            document = load(measured / "qualification.json")
+            if any(document.get(key) != value for key, value in request.items()):
+                raise ValueError("returned qualification differs from the pinned device plan")
+            programs, package_hash = (document[key] for key in ("candidate_programs_sha256", "candidate_package_sha256"))
+            if programs is not None or package_hash is not None:
+                source = measured / "package"
+                if package_sha256(source) != package_hash or card_lib.programs_sha256(source) != programs:
+                    raise ValueError("downloaded candidate package differs from the DevLab fingerprints")
+                output.mkdir(parents=True, exist_ok=True)
+                with tempfile.TemporaryDirectory(dir=output) as scratch:
+                    package = Path(scratch) / "package"
+                    shutil.copytree(source, package)
+                    package.rename(output / "package")
+            elif document.get("verdict") != "fail":
+                raise ValueError("passing device report does not identify a candidate package")
+        except (AttributeError, KeyError, OSError, ValueError) as error:
+            record_plan_failure(request, output, f"DevLab result could not be read: {error}")
+        else:
+            write(output / "qualification.json", document)
+    return 0
 
 
 def cmd_collect(args):
@@ -494,7 +566,7 @@ def main():
     plan.add_argument("--revision", required=True)
     plan.add_argument("--candidate-sdk", required=True)
     plan.add_argument("--generator-revision", required=True)
-    plan.add_argument("--device", required=True, choices=sorted(ab_jobs.DEVICES))
+    plan.add_argument("--device", choices=DEVICES, help="run one device for local diagnostics; by default plans both")
     plan.add_argument("--gufo-bundle-run")
     plan.add_argument("--output", required=True, type=Path)
     collect = actions.add_parser("collect")
@@ -502,9 +574,13 @@ def main():
     collect.add_argument("--job-dir", required=True, type=Path)
     collect.add_argument("--output", required=True, type=Path)
     collect.add_argument("--failure-summary", help="record a runner setup failure before measurement started")
+    prepare = actions.add_parser("prepare-results")
+    prepare.add_argument("--plan", required=True, type=Path)
+    prepare.add_argument("--artifacts", required=True, type=Path)
+    prepare.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
     try:
-        return (cmd_plan if args.action == "plan" else cmd_collect)(args)
+        return {"plan": cmd_plan, "collect": cmd_collect, "prepare-results": cmd_prepare_results}[args.action](args)
     except (OSError, ValueError) as error:
         parser.exit(1, f"{error}\n")
 

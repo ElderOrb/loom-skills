@@ -1,0 +1,65 @@
+"""Combine both DevLab device reports into one publication decision."""
+
+import argparse
+from pathlib import Path
+import shutil
+
+from uplift_qualify import DEVICES, card_lib, load, package_sha256, write
+
+
+SHARED = ("schema", "baseline_repo", "baseline_revision", "baseline_sdk", "baseline_sdk_selector",
+          "candidate_sdk", "candidate_sdk_selector", "generator_revision", "staging_repo",
+          "staging_parent", "run", "run_url", "threshold_pct")
+
+
+def combine(results, output):
+    reports = {}
+    packages = {}
+    failures = []
+    for device in DEVICES:
+        directory = results / device
+        report = load(directory / "qualification.json")
+        if report["device"] != device or report["verdict"] not in ("pass", "fail"):
+            raise ValueError(f"{device}: invalid device qualification")
+        if report["verdict"] == "fail":
+            failures.append(f"{device}: {report['summary']}")
+        reports[device] = report
+        digests = (report["candidate_package_sha256"], report["candidate_programs_sha256"])
+        if all(digests):
+            package = directory / "package"
+            if (package_sha256(package), card_lib.programs_sha256(package)) != digests:
+                raise ValueError(f"{device}: package differs from the measured candidate")
+            packages[device] = digests
+        elif any(digests) or report["verdict"] == "pass":
+            raise ValueError(f"{device}: incomplete candidate digests")
+
+    first, second = (reports[device] for device in DEVICES)
+    combined = {}
+    for field in SHARED:
+        if first[field] != second[field]:
+            raise ValueError(f"device reports disagree on {field}")
+        combined[field] = first[field]
+    if len(set(packages.values())) > 1:
+        failures.append("The GPUs qualified different candidate packages.")
+    for group in ("gates", "metrics"):
+        combined[group] = {f"{device}/{name}": row for device, report in reports.items()
+                           for name, row in report[group].items()}
+    package_hash, programs_hash = next(iter(packages.values()), (None, None))
+    combined.update(device_results=reports, candidate_package_sha256=package_hash,
+                    candidate_programs_sha256=programs_hash, qualified_at=max(r["qualified_at"] for r in reports.values()),
+                    verdict="fail" if failures else "pass",
+                    summary=" ".join(failures) if failures else "Both GPUs passed qualification.")
+    output.mkdir(parents=True, exist_ok=True)
+    if packages:
+        shutil.copytree(results / next(iter(packages)) / "package", output / "package")
+    write(output / "qualification.json", combined)
+    return combined
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("results", type=Path)
+    parser.add_argument("output", type=Path)
+    args = parser.parse_args()
+    result = combine(args.results, args.output)
+    print(result["summary"])

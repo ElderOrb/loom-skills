@@ -20,7 +20,8 @@ ENDPOINT = "https://huggingface.co"
 
 
 def qualification(passed=True, available=True, **overrides):
-    return {
+    individual = overrides.pop("device_overrides", {})
+    common = {
         "schema": 1,
         "baseline_repo": PROD,
         "baseline_revision": BASELINE,
@@ -30,14 +31,25 @@ def qualification(passed=True, available=True, **overrides):
         "staging_parent": STAGING,
         "candidate_programs_sha256": "e" * 64 if available else None,
         "candidate_package_sha256": "f" * 64 if available else None,
-        "verdict": "pass" if passed else "fail",
-        "gates": {"sampling": {"old": "pass", "new": "pass", "status": "pass"}},
-        "metrics": {"decode": {"old": 140.0, "new": 135.0, "status": "pass"}},
-        "device": "strix-halo",
         "qualified_at": "2026-11-30T16:20:00Z",
         "run": "123",
         **overrides,
     }
+    reports = {}
+    for gpu, speed in zip(publish.QUALIFICATION_DEVICES, (135.0, 142.0)):
+        failed = not passed and (gpu == "radeon-r9700" or not available)
+        reports[gpu] = {
+            **common,
+            "verdict": "fail" if failed else "pass",
+            "device": gpu,
+            "gates": {"sampling": {"old": "pass", "new": "fail" if failed else "pass",
+                                   "status": "regression" if failed else "pass"}},
+            "metrics": {"decode": {"old": 140.0, "new": speed, "status": "pass"}},
+            **individual.get(gpu, {}),
+        }
+    flat = {group: {f"{gpu}/{name}": row for gpu, report in reports.items() for name, row in report[group].items()}
+            for group in ("gates", "metrics")}
+    return {**common, **flat, "verdict": "pass" if passed else "fail", "device_results": reports}
 
 
 class PublishTests(unittest.TestCase):
@@ -176,6 +188,8 @@ class ComposeTests(unittest.TestCase):
             self.assertEqual(info["devices"]["gfx1152"], {"state": "not_measured"})
             self.assertEqual(info["devices"]["strix-halo"]["gates"]["sampling"]["status"], "pass")
             self.assertEqual(info["devices"]["strix-halo"]["performance"]["sessions"][0]["metrics"]["decode"]["loom"], 135)
+            self.assertEqual(info["devices"]["radeon-r9700"]["gates"]["sampling"]["status"], "fail")
+            self.assertEqual(info["devices"]["radeon-r9700"]["performance"]["sessions"][0]["metrics"]["decode"]["loom"], 142)
             self.assertEqual(publish.card_lib.load_json(out / "uplift.json"), record)
             self.assertEqual((out / "docs/asset.txt").read_bytes(), asset.read_bytes())
             self.assertFalse((out / "gen/retired.loom").exists())
@@ -184,6 +198,24 @@ class ComposeTests(unittest.TestCase):
     def test_missing_package_digests_cannot_pass(self):
         with self.assertRaises(ValueError):
             publish.qualification_record(qualification(available=False))
+
+    def test_single_device_cannot_publish(self):
+        evidence = qualification()
+        del evidence["device_results"]["radeon-r9700"]
+        with self.assertRaisesRegex(ValueError, "requires qualification reports"):
+            publish.qualification_record(evidence)
+
+    def test_production_requires_matching_candidate_on_both_devices(self):
+        evidence = qualification(device_overrides={"radeon-r9700": {"candidate_package_sha256": "0" * 64}})
+        with self.assertRaisesRegex(ValueError, "both devices to pass the same candidate"):
+            publish.qualification_record(evidence)
+
+    def test_one_successful_build_can_stage_a_package(self):
+        evidence = qualification(passed=False, device_overrides={"radeon-r9700": {
+            "candidate_programs_sha256": None, "candidate_package_sha256": None}})
+        record = publish.qualification_record(evidence)
+        self.assertTrue(record["candidate_available"])
+        self.assertEqual(record["target_repo"], STAGE)
 
 
 class IssueTests(unittest.TestCase):

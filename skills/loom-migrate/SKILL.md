@@ -36,16 +36,18 @@ Entries: [versions/v0.1.0-to-v0.2.0.md](versions/v0.1.0-to-v0.2.0.md) (hrx-loom 
 Run this from a loom-skills checkout with an authenticated GitHub CLI:
 
 ```sh
-python fleet/uplift_dispatch.py MODEL_SLUG X.Y.Z --device strix-halo
+python fleet/uplift_dispatch.py MODEL_SLUG X.Y.Z
 ```
 
-The wrapper resolves the current production commit and dispatches the workflow on main. Choose
-`radeon-r9700` for that runner. Supply `--gufo-bundle-run RUN_ID` when the published card passed
+The wrapper resolves the current production commit and dispatches the workflow on main.
+Supply `--gufo-bundle-run RUN_ID` when the published card passed
 the logits gate. The run must have a retained `gufo-bundle` artifact. Use `--dry-run` to print the
 resolved dispatch or `--qualify-only` to collect DevLab evidence without publication.
 
-Each dispatch qualifies the selected device. Its result artifact includes per-gate outcomes and
-paired metric values. The publication receipt records the destination commit and issue when applicable.
+Each dispatch qualifies both Strix Halo and the Radeon AI PRO R9700. Each GPU compares the
+old and new SDK on the same runner. Publication requires both GPUs to pass on the same package.
+The result includes per-device gate outcomes and paired metric values. The publication receipt
+records the destination commit and issue when applicable.
 An unsuccessful build can leave only failure evidence on staging because there is no usable candidate package.
 
 ## The procedure (any adjacent pair)

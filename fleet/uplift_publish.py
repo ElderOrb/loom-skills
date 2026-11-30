@@ -23,6 +23,8 @@ PRODUCTION = "loom-fun"
 STAGING = "loom-fun-staging"
 GITHUB_REPO = "loom-fun/loom-skills"
 RECORD = "uplift.json"
+QUALIFICATION_DEVICES = ("strix-halo", "radeon-r9700")
+PACKAGE_DIGESTS = ("candidate_programs_sha256", "candidate_package_sha256")
 
 
 def matches(pattern, value):
@@ -57,7 +59,7 @@ def qualification_record(qualification):
     for name in ("gates", "metrics"):
         if not isinstance(qualification.get(name), dict):
             raise ValueError(f"{name}: expected an evidence object")
-    digests = [qualification[name] for name in ("candidate_programs_sha256", "candidate_package_sha256")]
+    digests = [qualification.get(name) for name in PACKAGE_DIGESTS]
     candidate_available = all(matches(r"[0-9a-f]{64}", digest) for digest in digests)
     if not candidate_available and (verdict != "fail" or digests != [None, None]):
         raise ValueError("qualification requires both candidate digests, or neither for a failed build")
@@ -66,12 +68,7 @@ def qualification_record(qualification):
     staging_parent = qualification.get("staging_parent")
     if staging_parent is not None and not is_commit(staging_parent):
         raise ValueError("staging_parent must be an immutable commit or null")
-    if verdict == "pass":
-        if not qualification["gates"] or not qualification["metrics"]:
-            raise ValueError("a passing qualification requires gate and performance evidence")
-        if any(row["status"] in ("missing", "regression")
-               for group in ("gates", "metrics") for row in qualification[group].values()):
-            raise ValueError("a passing qualification contains a regression or missing evidence")
+    validate_devices(qualification, digests)
     digest = hashlib.sha256(json.dumps(qualification, sort_keys=True, separators=(",", ":"),
                                        allow_nan=False).encode("utf-8")).hexdigest()
     slug = repo.split("/")[1]
@@ -81,6 +78,46 @@ def qualification_record(qualification):
     if verdict == "fail":
         record["issue_milestone"] = f"Uplift to SDK v{qualification['candidate_sdk']}"
     return record
+
+
+def validate_devices(qualification, digests):
+    reports = qualification.get("device_results")
+    if not isinstance(reports, dict) or set(reports) != set(QUALIFICATION_DEVICES):
+        raise ValueError("publication requires qualification reports from strix-halo and radeon-r9700")
+    pins = ("schema", "baseline_repo", "baseline_revision", "baseline_sdk", "baseline_sdk_selector",
+            "candidate_sdk", "candidate_sdk_selector", "generator_revision", "staging_parent")
+    package_options = []
+    all_pass = True
+    for gpu in QUALIFICATION_DEVICES:
+        report = reports[gpu]
+        if not isinstance(report, dict) or report.get("device") != gpu:
+            raise ValueError(f"{gpu}: device report does not match its identity")
+        if any(report.get(pin) != qualification.get(pin) for pin in pins):
+            raise ValueError(f"{gpu}: device report does not match the combined qualification pins")
+        state = report.get("verdict")
+        if state not in ("pass", "fail"):
+            raise ValueError(f"{gpu}: device report needs a conclusive pass or fail")
+        all_pass &= state == "pass"
+        pair = [report.get(name) for name in PACKAGE_DIGESTS]
+        if all(matches(r"[0-9a-f]{64}", digest) for digest in pair):
+            package_options.append(pair)
+        elif state != "fail" or pair != [None, None]:
+            raise ValueError(f"{gpu}: device report has invalid candidate digests")
+        for group in ("gates", "metrics"):
+            rows = report.get(group)
+            if not isinstance(rows, dict) or (state == "pass" and not rows):
+                raise ValueError(f"{gpu}: device report is missing {group} evidence")
+            if state == "pass" and any(row["status"] in ("missing", "regression") for row in rows.values()):
+                raise ValueError(f"{gpu}: a passing report contains a regression or missing evidence")
+    for group in ("gates", "metrics"):
+        expected = {f"{gpu}/{name}": row for gpu, report in reports.items() for name, row in report[group].items()}
+        if qualification[group] != expected:
+            raise ValueError(f"combined {group} does not match the device reports")
+    if digests != (package_options[0] if package_options else [None, None]):
+        raise ValueError("combined candidate must match the first available qualified package")
+    common_pass = all_pass and len(package_options) == 2 and package_options[0] == package_options[1]
+    if (qualification["verdict"] == "pass") != common_pass:
+        raise ValueError("publication requires both devices to pass the same candidate package")
 
 
 def sdk_version(config):
@@ -125,21 +162,29 @@ def candidate_evidence(record):
 
 def generate_info(api, out, record):
     old = card_lib.normalize(read_remote(api, record["baseline_repo"], "info.json", record["baseline_revision"]))
-    # Qualification measures the new SDK on one device. Keep card choices and
-    # supported devices without attributing the baseline SDK's measurements to it.
-    old["devices"] = {gpu: {"state": "not_measured"} for gpu in old["devices"]}
+    # Keep device entries without attributing the baseline SDK's measurements to the new package.
+    old["devices"] = {gpu: {"state": "not_measured"} for gpu in old["devices"].keys() | set(QUALIFICATION_DEVICES)}
     old["sources"] = {}
     old["versions"].pop("package", None)
     old["card"].pop("features", None)
     base = out.parent / "baseline-info.json"
-    evidence = out.parent / "evidence.json"
     card_lib.write_json(base, old)
-    card_lib.write_json(evidence, candidate_evidence(record))
     org, _ = record["target_repo"].split("/")
     args = ["build", out, "--from-info", base, "--org", org, "--upstream", "none", "--device-results",
-            "none", "--generator-commit", record["generator_revision"], "--report", "generated", "--evidence", evidence]
-    if record.get("memory_bytes"):
-        args.extend(["--memory-bytes", record["memory_bytes"]])
+            "none", "--generator-commit", record["generator_revision"], "--report", "generated"]
+    evidence_files, memory = [], []
+    for gpu in QUALIFICATION_DEVICES:
+        report = record["device_results"][gpu]
+        if any(report[name] != record[name] for name in PACKAGE_DIGESTS):
+            continue
+        evidence = out.parent / f"evidence-{gpu}.json"
+        card_lib.write_json(evidence, candidate_evidence(report))
+        evidence_files.append(evidence)
+        if report.get("memory_bytes"):
+            memory.append(report["memory_bytes"])
+    if memory:
+        args.extend(["--memory-bytes", max(memory)])
+    args.extend(["--evidence", *evidence_files])
     run_card("make_info.py", *args)
 
 

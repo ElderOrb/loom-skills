@@ -8,6 +8,7 @@ result=$(cd "$2" && pwd)
 : "${WORK:?work directory on the runner's disk}"
 unset LOOM_VERSION
 export LOOM_SKILLS_COMMIT
+export PYTHONHASHSEED=0
 LOOM_SKILLS_COMMIT=$(git -C "$here" rev-parse HEAD)
 python3 - "$plan/request.json" "$LOOM_SKILLS_COMMIT" <<'PY'
 import json, sys

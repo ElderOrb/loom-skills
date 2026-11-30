@@ -15,14 +15,6 @@ on:
         description: Candidate hrx-loom PyPI version (X.Y.Z)
         required: true
         type: string
-      device:
-        description: DevLab device used for both versions
-        default: strix-halo
-        required: true
-        type: choice
-        options:
-          - strix-halo
-          - radeon-r9700
       gufo_bundle_run:
         description: Run ID with gufo-bundle artifact for published logits evidence
         type: string
@@ -42,8 +34,8 @@ jobs:
   plan:
     runs-on: ubuntu-24.04
     outputs:
-      labels: ${{ steps.plan.outputs.labels }}
-      disposition: ${{ steps.plan.outputs.disposition }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+      count: ${{ steps.plan.outputs.count }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -53,43 +45,42 @@ jobs:
           MODEL_REPO: ${{ inputs.repo }}
           BASELINE_REVISION: ${{ inputs.baseline_revision }}
           CANDIDATE_SDK: ${{ inputs.candidate_sdk }}
-          DEVICE: ${{ inputs.device }}
           GUFO_RUN: ${{ inputs.gufo_bundle_run }}
           HF_TOKEN: ${{ secrets.HF_LOOM_FACTORY }}
         run: |
-          if python3 fleet/uplift_qualify.py plan --repo "$MODEL_REPO" --revision "$BASELINE_REVISION" \
-             --candidate-sdk "$CANDIDATE_SDK" --generator-revision "$GITHUB_SHA" --device "$DEVICE" \
-             --gufo-bundle-run "$GUFO_RUN" --output plan; then
-            echo 'disposition=run' >> "$GITHUB_OUTPUT"
-            python3 - "$DEVICE" <<'PY' >> "$GITHUB_OUTPUT"
-          import json, sys
-          sys.path.insert(0, "skills/loom-kb")
-          import registry
-          print("labels=" + json.dumps(registry.device(sys.argv[1])["runner"]["labels"]))
+          python3 fleet/uplift_qualify.py plan --repo "$MODEL_REPO" --revision "$BASELINE_REVISION" \
+            --candidate-sdk "$CANDIDATE_SDK" --generator-revision "$GITHUB_SHA" \
+            --gufo-bundle-run "$GUFO_RUN" --output plan
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          with open("plan/matrix.json", encoding="utf-8") as f:
+              matrix = json.load(f)
+          print("matrix=" + json.dumps(matrix))
+          print("count=" + str(len(matrix["include"])))
           PY
-          elif [ -s plan/qualification.json ]; then
-            echo 'disposition=failed' >> "$GITHUB_OUTPUT"
-          else
-            exit 1
-          fi
       - uses: actions/upload-artifact@v4
         with:
           name: uplift-plan
           path: plan/
+          overwrite: true
           if-no-files-found: error
           retention-days: 14
 
   qualify:
     needs: plan
-    if: needs.plan.outputs.disposition == 'run'
-    runs-on: ${{ fromJSON(needs.plan.outputs.labels) }}
+    if: needs.plan.outputs.count != '0'
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    name: Qualify on ${{ matrix.device }}
+    runs-on: ${{ matrix.labels }}
     timeout-minutes: 240
     permissions:
       contents: read
       actions: read
     env:
       GH_TOKEN: ${{ github.token }}
-      GUFO_RUN: ${{ inputs.gufo_bundle_run }}
+      DEVICE: ${{ matrix.device }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -100,46 +91,76 @@ jobs:
           path: plan
       - name: Prepare work directory
         run: |
-          mkdir -p "$GITHUB_WORKSPACE/../devlab-uplift-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-          echo "WORK=$(realpath "$GITHUB_WORKSPACE/../devlab-uplift-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT")" >> "$GITHUB_ENV"
+          work="$GITHUB_WORKSPACE/../devlab-uplift-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$DEVICE"
+          mkdir -p "$work"
+          echo "WORK=$(realpath "$work")" >> "$GITHUB_ENV"
       - uses: actions/download-artifact@v4
-        if: inputs.gufo_bundle_run != ''
+        if: matrix.needs_bundle
         with:
           name: gufo-bundle
           run-id: ${{ inputs.gufo_bundle_run }}
           github-token: ${{ github.token }}
           path: ${{ env.WORK }}/bundle-download
       - name: Prepare the pinned logits bundle
-        if: inputs.gufo_bundle_run != ''
+        if: matrix.needs_bundle
         run: |
           mkdir -p "$WORK/bundle"
           tar -xzf "$WORK"/bundle-download/*.tar.gz -C "$WORK/bundle" --strip-components=1
           echo "GUFO_BUNDLE=$WORK/bundle" >> "$GITHUB_ENV"
       - name: Run paired correctness and performance qualification
-        run: bash .github/scripts/devlab_uplift.sh plan result
+        run: bash .github/scripts/devlab_uplift.sh "plan/$DEVICE" result
       - name: Record a failed runner setup
         if: failure()
         run: |
-          if [ ! -s result/qualification.json ] && [ -s plan/request.json ]; then
-            python3 fleet/uplift_qualify.py collect --plan plan --job-dir "${WORK:-result}/sdk-uplift" --output result \
+          if [ ! -s result/qualification.json ] && [ -s "plan/$DEVICE/request.json" ]; then
+            python3 fleet/uplift_qualify.py collect --plan "plan/$DEVICE" --job-dir "${WORK:-result}/sdk-uplift" --output result \
               --failure-summary "DevLab stopped before it could record the qualification. See the failed step in this run." || test -s result/qualification.json
           fi
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: uplift-result
+          name: uplift-device-${{ matrix.device }}
           path: result/
+          overwrite: true
           if-no-files-found: ignore
           retention-days: 14
       - name: Clean up DevLab work directory
         if: always() && env.WORK != ''
         run: rm -rf -- "$WORK"
 
-  publish:
+  combine:
     needs: [plan, qualify]
-    if: >-
-      always() && !cancelled() && inputs.publish && needs.plan.result == 'success' &&
-      (needs.plan.outputs.disposition == 'failed' || needs.qualify.result != 'skipped')
+    if: always() && !cancelled() && needs.plan.result == 'success'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: uplift-plan
+          path: plan
+      - uses: actions/download-artifact@v4
+        if: needs.plan.outputs.count != '0'
+        continue-on-error: true
+        with:
+          pattern: uplift-device-*
+          path: artifacts
+      - name: Combine the two device qualifications
+        run: |
+          python3 fleet/uplift_qualify.py prepare-results --plan plan --artifacts artifacts --output per-device
+          python3 fleet/uplift_combine.py per-device result
+      - uses: actions/upload-artifact@v4
+        with:
+          name: uplift-result
+          path: result/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14
+
+  publish:
+    needs: combine
+    if: always() && !cancelled() && inputs.publish && needs.combine.result == 'success'
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -150,7 +171,7 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
-          name: ${{ needs.plan.outputs.disposition == 'failed' && 'uplift-plan' || 'uplift-result' }}
+          name: uplift-result
           path: result
       - name: Publish the qualified candidate or record its failure
         env:
@@ -164,5 +185,6 @@ jobs:
         with:
           name: uplift-publication
           path: publication.json
+          overwrite: true
           if-no-files-found: ignore
           retention-days: 30
