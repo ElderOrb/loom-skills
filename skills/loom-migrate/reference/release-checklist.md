@@ -7,31 +7,24 @@ tracking issue loom-fun/loom-skills#1172). SKILL.md has the per-step detail for 
 
 ## Contents
 - 1. Organize
-- 2. Migrate and measure (loom-skills, staging)
+- 2. Qualify and publish individual cards
 - 3. Per-GPU serve lines and stock hosts
 - 4. Dependent repos and pages
-- 5. Promotion, in order
+- 5. Release integration
 - 6. Rules learned the hard way
 
 ## 1. Organize
 - [ ] One integration branch (`sdk<NNN>`) is the single promotion branch; parallel projects (new GPUs, features) PR into it, not `main`.
-- [ ] Nothing to `main` or the production HF org until the owner's single go (section 5); staging org only.
+- [ ] Dispatch published model upgrades individually. The qualification result determines each model's destination.
 - [ ] Tracking issue with this checklist; one PM talks to the owner; projects report to the PM.
 - [ ] Measure only on the stable release. A release candidate is pilot data: when the stable lands, retarget pins and re-measure.
 
-## 2. Migrate and measure (loom-skills, staging)
+## 2. Qualify and publish individual cards
 - [ ] Research, version entry, mechanical steps, fleet proof (SKILL.md steps 1-4); diff RC -> stable for breaking changes too.
 - [ ] SDK pin everywhere: `skills/loom-setup/scripts/install_loom.sh`, loom-setup docs, card Quick start pin, CI install steps and
       `.github/nightly-models.json`, starter kit pins (the version entry lists the files).
-- [ ] Sweep = new package on the new SDK only (methodology rule 17): Loom rows + gates. Reuse the stored llama.cpp rows and the old card's
-      Loom rows; a same-runner ABBA job only confirms a row outside its band.
-- [ ] In-job builds equal the published package (same build flags incl. `--slug`, programs hash compared before measuring).
-- [ ] Every slowdown root-caused before it is accepted: kernel GPU time vs wall time per dispatch, a catalog-model control, per-GPU split.
-      Decide "SDK regression vs our kernels vs a changed default" with evidence. A changed default is a card setting, not an
-      upstream bug.
-- [ ] Gate failures triaged; a failure that already existed on the old SDK is not a regression and is out of scope.
-- [ ] Final render of every card on staging (design, Quick start, device sections); live verification (programs hash, pin, sessions).
-- [ ] Smoke the staging cards right before the go: SKILL.md step 5 smoke (serve, one chat, one tool call) on a sample per GPU.
+- [ ] Qualify each pinned production model with the per-model DevLab workflow. Preserve the measured candidate and the old and new results.
+- [ ] Verify the old SDK tag and updated production card for a pass, or the staged candidate and matching milestone issue for a failure. Track outcomes on the uplift page.
 
 ## 3. Per-GPU serve lines and stock hosts
 - [ ] Each GPU's serve flags and presets are data (`fleet/devices/*.json`, card presets), rendered as one self-contained Quick start
@@ -56,17 +49,13 @@ tracking issue loom-fun/loom-skills#1172). SKILL.md has the per-step detail for 
 - [ ] Lemonade (lemonade-sdk/lemonade): a draft PR into the Loom backend PR's branch updating it for the new SDK.
 - [ ] Upstream SDK bugs: write them up with source refs; file only with the owner's OK.
 
-## 5. Promotion, in order (owner's go)
-1. [ ] Tag every `*-loom` production repo's head that still pins the outgoing SDK `v<old SDK>`:
-      `"${LOOM_SKILL_DIR}/scripts/tag_org.py" --org loom-fun --tag v<old>` (rule: `loom-fleet` reference/publish.md "Card tags").
-      The promoted cards get no tag now; they are tagged when they in turn move to a newer SDK.
-2. [ ] Merge `sdk<NNN>` -> `main`; tag the merge commit `sdk<new>-uN` (publish.md "Release tags").
-3. [ ] Promote: `skills/loom-benchmark/scripts/card/promote_staging.py --work DIR --all` (dry run, read its report), then the same
-      with `--execute`; verify every live card (programs hash, pin, Quick start).
-4. [ ] Publish the production HF org page.
-5. [ ] Merge the website PR; check the device pages.
-6. [ ] Merge the extension and weaver PRs; take the Lemonade PR out of draft; mark the Gufo PR ready if its maintainers agree.
-7. [ ] Clean up: close experiment PRs, delete merged branches, archive campaign dirs, final report.
+## 5. Release integration (owner's go)
+1. [ ] Reconcile the per-model outcomes. Each published card has its own rollback tag. Outstanding failures remain in the SDK milestone.
+2. [ ] Merge the kit release and tag its merge commit `sdk<new>-uN` (publish.md "Release tags").
+3. [ ] Publish the production HF org page.
+4. [ ] Merge the website PR; check the device pages.
+5. [ ] Merge the extension and weaver PRs; take the Lemonade PR out of draft; mark the Gufo PR ready if its maintainers agree.
+6. [ ] Clean up: close experiment PRs, delete merged branches, archive campaign dirs, final report.
 
 ## 6. Rules learned the hard way
 - Re-measure only what changed (rule 17); every DevLab job is a cost.

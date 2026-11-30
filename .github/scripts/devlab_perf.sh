@@ -461,9 +461,18 @@ if rules:
             out.append(ln); n += 1
     open(p, "w").write("\n".join(out)); print(f"ablation: doubled {n} launches")
 EOF
-  "$T" - "$pkg/model.json" "$(qv "$v" "print(json.dumps(v.get('execution') or {}))")" "$cardid-$v" "$(qv "$v" "print(json.dumps(v.get('cap_pool')))")" <<'EOF'
-import json, sys
+  "$T" - "$pkg/model.json" "$(qv "$v" "print(json.dumps(v.get('execution') or {}))")" "$cardid-$v" "$(qv "$v" "print(json.dumps(v.get('cap_pool')))")" "$(qv "$v" "print(json.dumps(v.get('preset_execution')))")" <<'EOF' || exit 1
+import copy, json, sys
 m = json.load(open(sys.argv[1])); ex = next(iter(m["presets"].values()))["execution"]
+presets = json.loads(sys.argv[5])
+if presets:
+    default = next(iter(m["presets"]))
+    assert default in presets, f"rebuilt default preset {default!r} is absent from the published package"
+    base = m["presets"][default]
+    for name, execution in presets.items():
+        m["presets"].setdefault(name, copy.deepcopy(base))
+        target = m["presets"][name]["execution"]
+        target.update({k: v for k, v in execution.items() if k != "pool_capacity" or k in target})
 cap = json.loads(sys.argv[4])   # "cap_pool": N (R9700, fixed backing commits the pool eagerly): a pool above N shrinks to N, the context with it
 for pr in m["presets"].values():   # the overrides apply to every preset (build.py --prefill-r9700 adds a second one)
     # a v0.2 package has no pool_capacity (the server derives the pool): an override of it is dropped there (and the served context is context_capacity)

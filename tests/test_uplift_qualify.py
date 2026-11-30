@@ -1,0 +1,158 @@
+import json
+from pathlib import Path
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "fleet"))
+import uplift_qualify as uplift
+
+
+class QualificationTests(unittest.TestCase):
+    def test_each_metric_is_checked_at_the_inclusive_threshold(self):
+        cases = [(100, 90, "regression"), (10.2, 9.18, "regression"),
+                 (100, 90.01, "pass"), (100, 130, "pass"),
+                 (100, None, "missing"), (100, float("nan"), "missing"),
+                 (100, 0, "missing")]
+        for old, new, status in cases:
+            with self.subTest(old=old, new=new):
+                self.assertEqual(uplift.metric_row(old, new)["status"], status)
+        self.assertEqual(uplift.metric_row(0.5, 0, acceptance=True)["status"], "regression")
+        self.assertEqual(uplift.metric_row(0, 0, acceptance=True)["status"], "pass")
+
+    def test_preexisting_gate_failure_is_distinguished_from_regression_and_missing(self):
+        cases = [("fail", "fail", "preexisting_failure"), ("fail", "pass", "pass"),
+                 ("pass", "fail", "regression"), ("pass", "skip", "regression"),
+                 ("pass", None, "missing"), (None, None, "missing")]
+        for old, new, status in cases:
+            with self.subTest(old=old, new=new):
+                self.assertEqual(uplift.gate_row(old, new)["status"], status)
+
+    def test_pinned_job_runs_both_sides_and_preserves_device_preset(self):
+        repo = "loom-fun/unsloth-Qwen3-0.6B-loom"
+        revision = "b" * 40
+        request = {"device": "radeon-r9700", "baseline_repo": repo, "baseline_revision": revision,
+                   "candidate_sdk_selector": "0.3.0"}
+        fixture = ROOT / "skills/loom-benchmark/scripts/card/test/r9700/pkg"
+        model = uplift.load(fixture / "model.json")
+        model["presets"]["chat-r9700"] = {**model["presets"]["chat"],
+            "execution": {**model["presets"]["chat"]["execution"], "prefill_capacity": 2048}}
+        cfg = uplift.load(fixture / "llm_config.json")
+        lock = uplift.load(fixture / "model.json.lock")
+        view = {"gates": {"compare": {"status": "pass"}},
+                "performance": {"sessions": [{"metrics": {"decode": {"loom": 200}}}]}}
+        info = {"devices": {"radeon-r9700": view}}
+        document = uplift.job_document(request, model, cfg, info, lock)
+        [job] = document["jobs"]
+        self.assertEqual(job["card"], f"{repo}@{revision}")
+        self.assertEqual(job["sdk"], "0.3.0")
+        variants = {entry["name"]: entry for entry in job["variants"]}
+        self.assertEqual(variants["fun"]["sdk"], "card")
+        self.assertEqual(variants["staging"]["sdk"], "0.3.0")
+        self.assertEqual(variants["staging"]["preset_execution"][request["preset"]],
+                         model["presets"][request["preset"]]["execution"])
+        self.assertEqual(request["preset"], "chat-r9700")
+        self.assertEqual(job["steps"][:4], ["perf:fun:1", "perf:staging:1", "perf:staging:1", "perf:fun:1"])
+        self.assertIn("gates:fun:full", job["steps"])
+        self.assertIn("gates:staging:full", job["steps"])
+        self.assertIn("compare", request["historical_passing_gates"])
+        self.assertEqual(request["metric_sessions"], 6)
+        self.assertEqual(request["streams4_sessions"], 4)
+
+    def test_comparison_requires_complete_same_runner_measurements(self):
+        request = {"expected_gates": ["compare", "golden"], "historical_passing_gates": ["compare"],
+                   "expected_metrics": ["decode", "prefill_1k", "prefill_2k"], "expected_acceptance": [],
+                   "metric_sessions": 2, "streams4_sessions": 2}
+        with tempfile.TemporaryDirectory() as folder:
+            out = Path(folder)
+            uplift.write(out / "summary.json", {"job": uplift.JOB, "runner": "devlab-test", "results": {}})
+            for variant in ("fun", "staging"):
+                uplift.write(out / f"gates_{variant}/gates.json", {"level": "full", "gates": {
+                    "compare": {"pass": False}, "golden": {"pass": False},
+                }, "context_admit": {"admitted": True}})
+            before = {"decode": [100, 100], "prefill_1k": [100, 100], "prefill_2k": [100, 100]}
+            after = {"decode": [90, 90], "prefill_1k": [180, 200], "prefill_2k": [103]}
+            with patch.object(uplift, "read_metrics", side_effect=[(before, {}), (after, {})]):
+                runner, gates, metrics = uplift.compare(request, out)
+        self.assertEqual(runner, "devlab-test")
+        self.assertEqual(gates["compare"]["status"], "regression")
+        self.assertEqual(gates["golden"]["status"], "preexisting_failure")
+        self.assertEqual(metrics["decode"]["status"], "regression")
+        self.assertEqual(metrics["prefill_1k"]["status"], "pass")
+        self.assertEqual(metrics["prefill_2k"]["status"], "missing")
+
+    def test_portable_package_uses_tested_programs_and_immutable_asset_lock(self):
+        fixture = ROOT / "skills/loom-benchmark/scripts/card/test/r9700/pkg"
+        model = uplift.load(fixture / "model.json")
+        lock = uplift.load(fixture / "model.json.lock")
+        revision = "a" * 40
+        with tempfile.TemporaryDirectory() as folder:
+            work = Path(folder)
+            local, output = work / "candidate", work / "portable"
+            uplift.write(local / "model.json", model, sort_keys=False)
+            uplift.write(local / "llm_config.json", {"gguf": "/local/parameter/weights.gguf",
+                                                     "generator": {"skills_commit": revision}})
+            (local / "program").mkdir()
+            (local / "program/llm.loom").write_text("// Generated by gen_llm.py from /local/cfg.json.\nIR\n", encoding="utf-8")
+            (local / "gen").mkdir()
+            (local / "gen/flash.loom").write_text("flash IR\n", encoding="utf-8")
+            (local / "tokenizer.json").write_text("{}", encoding="utf-8")
+            (local / "parameter").mkdir()
+            (local / "parameter/weights.gguf").write_text("weights", encoding="utf-8")
+            install = {"hrx_loom": "0.3.0", "source": "pypi", "wheel_sha256": "a" * 64}
+            uplift.stage_package(local, output, model, lock, install, {"generator_revision": revision})
+            self.assertFalse((output / "parameter").exists())
+            self.assertTrue((output / "gen/flash.loom").exists())
+            self.assertEqual(uplift.load(output / "llm_config.json")["sdk"], install)
+            self.assertEqual(uplift.load(output / "llm_config.json")["gguf"], "weights.gguf")
+            self.assertEqual(uplift.card_lib.programs_sha256(local), uplift.card_lib.programs_sha256(output))
+            digest = uplift.package_sha256(output)
+            uplift.write(output / "info.json", {"ignored": True})
+            self.assertEqual(uplift.package_sha256(output), digest)
+            uplift.write(output / "model.json", model)
+            self.assertNotEqual(uplift.package_sha256(output), digest)
+
+    def test_failure_report_preserves_reviewed_staging_parent_without_candidate(self):
+        request = {"baseline_repo": "loom-fun/Example", "staging_parent": "a" * 40}
+        result = uplift.report(request, gates={"build": uplift.gate_row(None, "fail")}, error="build failed")
+        self.assertEqual(result["verdict"], "fail")
+        self.assertEqual(result["staging_parent"], "a" * 40)
+        self.assertIsNone(result["candidate_package_sha256"])
+        self.assertIsNone(result["candidate_programs_sha256"])
+        json.dumps(result, allow_nan=False)
+
+    def test_unsupported_catalog_records_a_failure_with_the_pinned_sdk(self):
+        args = SimpleNamespace(repo="loom-fun/Example", revision="b" * 40, candidate_sdk="0.3.0",
+                               generator_revision="a" * 40, device="strix-halo", gufo_bundle_run=None)
+        with tempfile.TemporaryDirectory() as folder:
+            args.output = Path(folder)
+            files = {"llm_config.json": None, "catalog.json": {"sdk": {"hrx_loom": "0.2.0"}, "catalog": True},
+                     "model.json": {}, "info.json": {"schema": "loom-card/3", "devices": {}}}
+            with patch.object(uplift, "hub_json", return_value=None), patch.object(
+                uplift, "pinned_card", side_effect=lambda repo, revision, name, **kwargs: files[name],
+            ):
+                self.assertEqual(uplift.cmd_plan(args), 1)
+            record = uplift.load(args.output / "qualification.json")
+        self.assertEqual(record["baseline_sdk"], "0.2.0")
+        self.assertEqual(record["verdict"], "fail")
+        self.assertIn("no compatible LLM regeneration path", record["summary"])
+        self.assertIsNone(record["candidate_package_sha256"])
+
+    def test_collection_reports_compiler_setup_error_without_a_candidate(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            args = SimpleNamespace(plan=root / "plan", job_dir=root / "job", output=root / "result",
+                                   failure_summary="DevLab bundle setup failed")
+            uplift.write(args.plan / "request.json", {"baseline_repo": "loom-fun/Example", "staging_parent": None})
+            self.assertEqual(uplift.cmd_collect(args), 1)
+            record = uplift.load(args.output / "qualification.json")
+            self.assertFalse((args.output / "package").exists())
+        self.assertEqual(record["summary"], "DevLab bundle setup failed")
+        self.assertEqual(record["gates"]["build"]["status"], "regression")
+
+
+if __name__ == "__main__":
+    unittest.main()
