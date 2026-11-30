@@ -190,3 +190,19 @@ jobs:
           overwrite: true
           if-no-files-found: ignore
           retention-days: 30
+
+  refresh-dashboard:
+    needs: publish
+    if: always() && !cancelled() && needs.publish.result == 'success'
+    runs-on: ubuntu-24.04
+    permissions: {}
+    steps:
+      - name: Refresh the uplift dashboard
+        env:
+          GH_TOKEN: ${{ secrets.LOOM_DEV_ACTIONS_TOKEN }}
+        run: |
+          if [[ -z "$GH_TOKEN" ]]; then
+            echo "::error::Set LOOM_DEV_ACTIONS_TOKEN to a token with Actions write access to loom-fun/loom-dev."
+            exit 1
+          fi
+          gh workflow run summaries.yml --repo loom-fun/loom-dev --ref main

@@ -58,6 +58,11 @@ run `python fleet/uplift_publish.py result/qualification.json result/package --r
 with authorized Hub and GitHub credentials. This reuses the measured result and checks the pinned
 parent before writing.
 
+After a production or staging publication, DevLab dispatches the dashboard's
+`summaries.yml` workflow on `loom-fun/loom-dev`. Set the `LOOM_DEV_ACTIONS_TOKEN`
+Actions secret in `loom-skills` to a fine-grained token scoped to `loom-dev` with
+Actions read and write permission. If dispatch fails, rerun the failed dashboard job.
+
 ## The procedure (any adjacent pair)
 
 The end-to-end checklist for a whole release, including the repos and pages outside loom-skills and the promotion order:
