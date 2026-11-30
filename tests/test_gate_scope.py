@@ -26,6 +26,9 @@ class GateScopeTests(unittest.TestCase):
             base = Path(temp)
             scripts = base / "skills/loom-benchmark/scripts"   # card_lib reads the registry from skills/loom-kb
             shutil.copytree(REPO / "skills/loom-kb", base / "skills/loom-kb", ignore=shutil.ignore_patterns("__pycache__"))
+            sdk_pin = Path("skills/loom-setup/scripts/sdk_pin.py")
+            (base / sdk_pin).parent.mkdir(parents=True)
+            shutil.copyfile(REPO / sdk_pin, base / sdk_pin)
             (scripts / "card").mkdir(parents=True)
             shutil.copyfile(REPO / "skills/loom-benchmark/scripts/_lib.sh", scripts / "_lib.sh")
             shutil.copyfile(REPO / "skills/loom-benchmark/scripts/card/card_lib.py", scripts / "card/card_lib.py")
