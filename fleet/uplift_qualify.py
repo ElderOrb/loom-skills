@@ -35,6 +35,7 @@ import sdk_pin
 
 
 SHA = re.compile(r"[0-9a-f]{40}\Z")
+DIGEST = re.compile(r"[0-9a-f]{64}\Z")
 REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
 SDK = re.compile(r"(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\Z")
 THRESHOLD = 10
@@ -355,8 +356,12 @@ def stage_package(local, out, baseline_model, baseline_lock, candidate_install, 
 
 
 def validate_install(install, pin):
-    if any(install.get(key) != pin[key] for key in ("hrx_loom", "source", "wheel_sha256", "artifact_id") if key in pin):
+    if any(install.get(key) != pin[key] for key in (
+        "hrx_loom", "source", "wheel_sha256", "artifact_id"
+    ) if pin.get(key)):
         raise ValueError("measured SDK does not match the requested package pin")
+    if pin.get("hrx_system_sha") and install.get("hrx_system_sha") not in {None, pin["hrx_system_sha"]}:
+        raise ValueError("measured SDK reports a different hrx-system commit")
 
 
 def validate_preset(out, request):
@@ -440,11 +445,16 @@ def cmd_collect(args):
         pinned = f"{request['baseline_repo']}@{request['baseline_revision']}"
         if (out / "card_revision.txt").read_text(encoding="utf-8").strip() != pinned:
             raise ValueError("DevLab did not fetch the requested baseline commit")
+        baseline_programs = (out / "programs_sha256.txt").read_text(encoding="utf-8").strip()
+        if not DIGEST.fullmatch(baseline_programs) or (
+            out / "programs_sha256_fun.txt"
+        ).read_text(encoding="utf-8").strip() != baseline_programs:
+            raise ValueError("measured baseline programs differ from the pinned card")
+        request["baseline_programs_sha256"] = baseline_programs
         old_install = load(out / "sdk_fun.json")
         validate_install(old_install, load(args.plan / "baseline_pin.json"))
         new_install = load(out / "sdk_staging.json")
-        validate_install(new_install, {"hrx_loom": request["candidate_sdk"],
-                                      "source": "release" if request["candidate_sdk_selector"].startswith("release:") else "pypi"})
+        validate_install(new_install, {"hrx_loom": request["candidate_sdk"], "source": "pypi"})
         validate_preset(out, request)
         runner, gates, metrics = compare(request, out)
         candidate = args.job_dir / "staging/pkg"
