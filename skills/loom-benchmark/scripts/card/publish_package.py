@@ -39,7 +39,18 @@ import subprocess
 import sys
 
 SKIP = re.compile(r"^(parameter(/.*)?|.*\.gguf|model_target\.json|model_d\d+\.json|\.loom-fetch\.lock|\.cache(/.*)?)$")
-CARD = ("README.md", "info.json", "REPORT.md")
+# The Hub counts a model's downloads by requests to config.json when no registered library applies (hrx-loom isn't one).
+# Loom never reads this file: a full fetch requests it once, while our tooling fetches named files and never counts.
+STATS = "config.json"
+CARD = ("README.md", "info.json", "REPORT.md", STATS)  # upload writes STATS itself
+STATS_BODY = {"library": "hrx-loom", "format": "loom-package",
+              "note": "Marker so the Hugging Face Hub counts downloads; Loom does not read it."}
+
+
+def write_stats_marker(out):
+    with open(os.path.join(out, STATS), "w", encoding="utf-8") as f:
+        json.dump(STATS_BODY, f, indent=2)
+        f.write("\n")
 
 
 def fetch_supports(loom_fetch, flag):
@@ -289,6 +300,7 @@ def parse_upload_receipt(output, repo, parent_commit, endpoint=None):
 def cmd_upload(a):
     a.repo = target_repo(a.org, a.repo)
     xsj_programs = check_card_text(a.out, a.repo)
+    write_stats_marker(a.out)
     local = {os.path.relpath(os.path.join(r, f), a.out).replace(os.sep, "/") for r, _, fs in os.walk(a.out) for f in fs}
     if a.dry_run:
         files = sorted(f for f in local if not a.card_only or f in CARD)
