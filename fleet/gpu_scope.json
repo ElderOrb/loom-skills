@@ -12,6 +12,9 @@
   },
   "unsloth-Inkling-2-Mini-loom": {
    "radeon-r9700": "Out of scope for the R9700 for now (owner, Dec 1 2026): its attention kernels do not compile for RDNA4 on SDK 0.3.0; set false to add the R9700 once fixed."
+  },
+  "unsloth-Qwen3.8-Flash-Next-loom": {
+   "radeon-r9700": "Out of scope for the R9700 (owner, Dec 1 2026): the vision-mtp package needs about 118 GB and cannot fit the 32 GB card."
   }
  }
 }
