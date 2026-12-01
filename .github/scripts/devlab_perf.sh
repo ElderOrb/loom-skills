@@ -1086,7 +1086,12 @@ PY
       else
         LLAMACPP_DIR=${LLAMACPP_DIR:-$("$B/fetch_llamacpp.sh" "$WORK/llamacpp" "$tag" | tail -1)}; export LLAMACPP_DIR LLAMA_CACHE_BUILD=$tag
       fi
-      if [ "$carried" = 1 ]; then unset LOOM_KIT; else export LOOM_KIT=${KIT[$p1]}; fi   # carried: no kit; _lib.sh picks renderers/<call_format>
+      export LOOM_KIT=${KIT[$p1]}
+      if [ "$carried" = 1 ]; then   # carried (fleet/carried.json): no kit models the package's chat program; its renderers/<call_format> does
+        cf=$("$T" -c "import json,sys; print((json.load(open(sys.argv[1])).get('chat') or {}).get('call_format') or '-')" "$D/$p1/pkg/llm_config.json")
+        [ -f "$B/renderers/$cf/chat_probe.py" ] || { res[$s]="ERROR: carried package with call_format '$cf' has no renderers/$cf"; echo "RESULT $job $s: ${res[$s]}"; continue; }
+        export LOOM_KIT=$B/renderers/$cf
+      fi
       # The reference outputs are invariant inputs: they are restored before gates.sh runs, so a run whose requests are all cached never loads the
       # reference engine (vLLM was 72 % of a typical job). The committed store .github/devlab/reference_cache/<org>__<repo>__<ENGINE>.tgz
       # (skills/loom-benchmark/scripts/reference_cache.py), automatically: ENGINE = vllm-<VERSION> for a safetensors package (its checkpoint's repo),
