@@ -367,16 +367,19 @@
       "dir": "granite_vision",
       "gen": "granite_vision/gen_tests.py",
       "gen_variants": [
-        "base"
+        "base",
+        "old"
       ],
       "files": [
         "bench.loom",
+        "bench_old.loom",
         "bench_parts.loom"
       ],
       "tests": [
         "test_granite.loom",
         "test_basic.loom",
         "test_attn.loom",
+        "test_gemm.loom",
         "test_encoder.loom"
       ],
       "config": [],
@@ -385,7 +388,7 @@
         "--batch-size=2",
         "--profile-final-batch=true"
       ],
-      "repeats": 1
+      "repeats": 2
     }
   ]
 }

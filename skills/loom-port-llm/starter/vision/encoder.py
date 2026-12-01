@@ -1,6 +1,6 @@
 """Vision encoder plan for a GGUF mmproj: config from metadata + an ordered list of kernel launches.
 Backends render the plan into a loom-test check.case (whole-encoder test) or a command program (serving)."""
-import math
+import math, os
 try:   # the GGUF projector reader; a safetensors checkpoint (config_st) needs neither gguf nor numpy
     import gguf
 except ImportError:
@@ -113,12 +113,19 @@ def build(c):
     W = lambda n: ("W", n)          # weight reference
     B = lambda n: ("B", n)          # activation buffer
     S = lambda n: ("S", n)          # runtime scalar
-    rs = p.k(G.row_scale())
+    rs = p.k(G.row_scale()); scaled = {}
     def lin(xbuf, K, N, wname, ybuf, rows, act="none", bias=None, clamp_pref=None):
         src = xbuf
         if clamp_pref and (clamp_pref + ".input_min") in c["tensors"]:
             cl = p.k(G.clamp()); p.launch(cl, [S(f"{rows}*{K}")], [S(f"{rows}*{K}"), B(xbuf), W(clamp_pref + ".input_min"), W(clamp_pref + ".input_max"), B("xs")]); src = "xs"
-        p.launch(rs if K % 8 == 0 else p.k(G.row_scale(K)), [S(rows + "p")], [S(rows + "p"), S(str(K)), B(src), B("sc"), B("x16")])
+        # x16 / sc already hold this input when the last row scale was of (src, rows, K) and nothing since wrote src, x16 or sc
+        # (the q / k / v projections of one normed input; VISION_SCALE_REUSE=0: one row scale per projection)
+        key = (src, rows, K); last = scaled.get("key")
+        reuse = last == key and os.environ.get("VISION_SCALE_REUSE", "1") != "0" and all(
+            op[2][-1] not in (B(src), B("x16"), B("sc")) for op in p.ops[scaled["at"]:])
+        if not reuse:
+            p.launch(rs if K % 8 == 0 else p.k(G.row_scale(K)), [S(rows + "p")], [S(rows + "p"), S(str(K)), B(src), B("sc"), B("x16")])
+            scaled.update(key=key, at=len(p.ops))
         gm = p.k(G.gemm(fmt_of(c, wname), K, N))
         p.launch(gm, [S(rows + "p"), S(str(N))], [S(rows + "p"), S(str(K)), S(str(N)), B("x16"), B("sc"), W(wname), B(ybuf)])
         if bias is not None and bias in c["tensors"]:
@@ -142,8 +149,16 @@ def build(c):
     p.launch(pk, [S("n_pix")], [S("n_pix"), B("pix"), B("pixf")])
     hf3d = c.get("patch_layout") == "hf3d"   # the checkpoint's conv3d weight [E, 3, 2, P, P]: both temporal taps in one tensor
     dual = hf3d or "v.patch_embd.weight.1" in c["tensors"]; bias = "v.patch_embd.bias" in c["tensors"]
-    pe = p.k(G.patch_embed(P, E, fmt_of(c, "v.patch_embd.weight"), order, dual, bias, layout="hf3d" if hf3d else "gguf"))
-    p.launch(pe, [S("T")], [S("T"), S("gw"), S("img_w"), B("pixf"), W("v.patch_embd.weight")] + ([W("v.patch_embd.weight.1")] if dual and not hf3d else []) + ([W("v.patch_embd.bias")] if bias else []) + [B("h")])
+    pfmt = fmt_of(c, "v.patch_embd.weight"); KP = 3 * P * P
+    if not dual and KP % 64 == 0 and E % 64 == 0 and pfmt in ("f16", "bf16", "f32") and os.environ.get("VISION_PATCH_GEMM", "1") != "0":
+        # im2col into the f16 GEMM operand + the WMMA GEMM (the weight [E, 3, P, P] is the GEMM's [N, K] as stored)
+        ik = p.k(G.patch_im2col(P, order)); p.launch(ik, [S("Tp")], [S("Tp"), S("T"), S("gw"), S("img_w"), B("pixf"), B("x16"), B("sc")])
+        gm = p.k(G.gemm(pfmt, KP, E)); p.launch(gm, [S("Tp"), S(str(E))], [S("Tp"), S(str(KP)), S(str(E)), B("x16"), B("sc"), W("v.patch_embd.weight"), B("h")])
+        if bias:
+            ba = p.k(G.bias_act(E, "none")); p.launch(ba, [S("T")], [S("T"), B("h"), W("v.patch_embd.bias"), B("h")])
+    else:
+        pe = p.k(G.patch_embed(P, E, pfmt, order, dual, bias, layout="hf3d" if hf3d else "gguf"))
+        p.launch(pe, [S("T")], [S("T"), S("gw"), S("img_w"), B("pixf"), W("v.patch_embd.weight")] + ([W("v.patch_embd.weight.1")] if dual and not hf3d else []) + ([W("v.patch_embd.bias")] if bias else []) + [B("h")])
     if fam == GRANITE:
         _granite(p, c, lin, norm, add)
         return p

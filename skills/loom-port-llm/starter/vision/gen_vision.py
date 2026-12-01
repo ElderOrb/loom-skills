@@ -349,10 +349,90 @@ def gemm_any(fmt, K, N):
     return name, src
 
 
+def _sub1(s, old, new):
+    assert s.count(old) == 1, old
+    return s.replace(old, new)
+
+def gemm_edge(fmt, K, N):
+    """The WMMA GEMM (gen_gemm's 64x64 tile, rows a multiple of 64) for K a multiple of 16 and any N: the last K step stages
+    zeros past K (x and w), weight rows past N are clamped to row N-1 (their columns are never stored), and the last column
+    tile goes through workgroup memory with a per-column mask. Same launch signature as gemm / gemm_any. SigLIP / Qwen-VL
+    encoder FFN 1152 x 4304 and 4304 x 1152: 6.5 + 22.9 ms per layer on gemm_any (5 tiles, DevLab kbench 46552067589)."""
+    assert K % 16 == 0 and fmt in _DEQ, (fmt, K)
+    base = f"{_gg.PREFIX}_gemm_{fmt}_store"; name = f"v_gemm_edge_{fmt}_{K}x{N}"
+    NP = -(-N // 64) * 64; KS = -(-K // 64)
+    s = _gg.gemm(fmt, "store").replace(base, name)
+    s = s.replace("range(%rows_arg, 64, 8192)", f"range(%rows_arg, 64, {MAXROWS})")
+    s = re.sub(r"%k = index.assume %k_arg \[[^\]]*\] : index", f"%k = index.constant {K} : index", s)
+    s = re.sub(r"%n = index.assume %n_arg \[[^\]]*\] : index", f"%n = index.constant {NP} : index\n  %nreal = index.constant {N} : index\n  %nlast = index.constant {N - 1} : index", s)
+    s = _sub1(s, "  %out_tiles = index.div %n, %c64 : index", f"  %out_tiles = index.constant {NP // 64} : index")
+    # row stride in bytes: K values of the format (gen_gemm's blocks of 32 assume K % 32 == 0)
+    vb = {"f16": 2, "bf16": 2, "f32": 4}[fmt]
+    s = re.sub(r"  %blocks = index.div %k, %c\d+ : index\n  %row_bytes = index.scale %blocks, %block_bytes : index, offset -> offset",
+               f"  %row_bytes = index.constant {K * vb} : offset", s)
+    assert f"%row_bytes = index.constant {K * vb}" in s
+    s = _sub1(s, "%y_layout = encoding.layout.strided [%n, %c1]", "%y_layout = encoding.layout.strided [%nreal, %c1]")
+    s = _sub1(s, "%tile_first = index.madd %row_origin, %n, %out_origin", "%tile_first = index.madd %row_origin, %nreal, %out_origin")
+    s = _sub1(s, "  %bounded_w_out_row = index.assume %w_out_row [lt(%w_out_row, %n)] : index",
+              "  %w_out_clamped = index.min %w_out_row, %nlast : index\n  %bounded_w_out_row = index.assume %w_out_clamped [lt(%w_out_clamped, %nreal)] : index")
+    s = _sub1(s, "  %k_steps = index.div %k, %c64 : index", f"  %k_steps = index.constant {KS} : index")
+    if K % 64:   # the last step: 16-value chunks at or past K stage zeros
+        i0 = s.index("    %x_half = vector.load %x_view")
+        i1 = s.index("    vector.store %deq0, %w_stage_view")
+        body = s[i0:i1]
+        body = body.replace("    vector.store %x_half, %x_stage_view[%stage_row, %stage_col] : vector<16xf16>, view<64x72xf16>\n", "")
+        body = body.replace("    %w_col = index.add %k_origin, %stage_col : index\n", "")
+        xl, wl = body.split("\n", 1)   # the x load (one line), then the weight dequant
+        ind = lambda t: "\n".join("  " + l if l.strip() else l for l in t.split("\n"))
+        z = "      %z16{0} = vector.splatf 0.0 : vector<16xf16>\n      scf.yield %z16{0} : vector<16xf16>\n"
+        # two single-result ifs (the gfx12 twin pass rejects a "vector<16xf16>, vector<16xf16>" type pair)
+        new = ("    %w_col = index.add %k_origin, %stage_col : index\n"
+               "    %k_live = index.cmp ult, %x_col, %k : index\n"
+               "    %x_half = scf.if %k_live -> (vector<16xf16>) {\n" + ind(xl.replace("%x_half = ", "%x_half_l = ")) + "\n"
+               "      scf.yield %x_half_l : vector<16xf16>\n    } else {\n" + z.format("x") + "    }\n"
+               "    %deq0 = scf.if %k_live -> (vector<16xf16>) {\n" + ind(wl.replace("%deq0 = ", "%deq0_l = ")) +
+               "      scf.yield %deq0_l : vector<16xf16>\n    } else {\n" + z.format("w") + "    }\n"
+               "    vector.store %x_half, %x_stage_view[%stage_row, %stage_col] : vector<16xf16>, view<64x72xf16>\n")
+        s = s[:i0] + new + s[i1:]
+    if N % 64:   # the last column tile: through workgroup memory, columns < N only
+        st = ('''  vector.fragment.store<result> %a0, %y_view[%bounded_wave_row, %bounded_wave_out] shape [%c16, %c16] : vector<8xf32>, view<64x64xf32, %y_layout>
+  vector.fragment.store<result> %a1, %y_view[%bounded_wave_row, %wave_out1] shape [%c16, %c16] : vector<8xf32>, view<64x64xf32, %y_layout>
+''')
+        s = _sub1(s, st, f'''  %tile_end = index.add %out_origin, %c64 : index
+  %full_tile = index.cmp ule, %tile_end, %nreal : index
+  scf.if %full_tile {{
+{st}  }} else {{
+    %pt_bytes = index.constant 16384 : offset
+    %pt = buffer.alloca<workgroup> align(16) %pt_bytes : buffer
+    %pt_view = buffer.view %pt[%origin] : buffer -> view<64x64xf32>
+    vector.fragment.store<result> %a0, %pt_view[%bounded_wave_row, %bounded_wave_out] shape [%c16, %c16] : vector<8xf32>, view<64x64xf32>
+    vector.fragment.store<result> %a1, %pt_view[%bounded_wave_row, %wave_out1] shape [%c16, %c16] : vector<8xf32>, view<64x64xf32>
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    %yg = buffer.view %y[%origin] : buffer -> view<[%rows]x{N}xf32>
+    %prow = index.add %row_origin, %stage_row : index
+    %bprow = index.assume %prow [lt(%prow, %rows)] : index
+    scf.for %j = [%c0 to %c16 step %c1] {{
+      %pc = index.add %stage_col, %j : index
+      %bpc = index.assume %pc [range(%pc, 0, 63)] : index
+      %gc = index.add %out_origin, %bpc : index
+      %glive = index.cmp ult, %gc, %nreal : index
+      scf.if %glive {{
+        %bgc = index.assume %gc [lt(%gc, %nreal)] : index
+        %pv = view.load %pt_view[%stage_row, %bpc] : view<64x64xf32> -> f32
+        view.store %pv, %yg[%bprow, %bgc] : f32, view<[%rows]x{N}xf32>
+      }}
+    }}
+  }}
+''')
+    return name, _rdna4.with_twins(s)
+
 def gemm(fmt, K, N, mode="store"):
     """Shape-specialized GEMM: Y[rows, N] (+)= X16[rows, K] . W[N, K]^T; rows a multiple of 64.
-    Shapes the WMMA tiles cannot cover (K or N not a multiple of 64) take gemm_any (same launch signature)."""
+    Shapes the 64-aligned WMMA tiles cannot cover (K or N not a multiple of 64): gemm_edge when K is a multiple of 16
+    (VISION_GEMM_EDGE=0: gemm_any), else gemm_any (same launch signature)."""
     if (K % 64 or N % 64) and mode == "store":
+        if K % 16 == 0 and fmt in _DEQ and _os.environ.get("VISION_GEMM_EDGE", "1") != "0":
+            return gemm_edge(fmt, K, N)
         return gemm_any(fmt, K, N)
     assert K % 64 == 0 and N % 64 == 0, (K, N)
     base = f"{_gg.PREFIX}_gemm_{fmt}_{mode}"; name = f"v_gemm_{fmt}_{mode}_{K}x{N}"
@@ -513,6 +593,77 @@ def patch_embed(P, E, fmt, order, dual=False, bias=False, layout="gguf"):
 }
 ''', E=E))
     return name, "\n".join(lines)
+
+def patch_im2col(P, order):
+    """The patch embedding as a GEMM operand: x16[t, k] = f16 pixel k = (c, ky, kx) of patch t (the weight's [E, 3, P, P]
+    order), scales[t] = (1, 1); rows t >= T (up to the padded Tp the grid covers) are zero with scales (0, 0). The WMMA GEMM
+    (gemm, K = 3 P^2) then replaces patch_embed's scalar dot loop (granite4_vision, 5 tiles: 52 ms on patch_embed)."""
+    K = 3 * P * P
+    name = f"v_im2col_{P}_{order}"
+    return name, T('''kernel.def export("$NAME") @$NAME(%rows: index) {
+  %c1 = index.constant 1 : index
+  %c256 = index.constant 256 : index
+  kernel.launch.config workgroups(%rows, %c1, %c1) workgroup_size(%c256, %c1, %c1) : index
+} launch(%rows_arg: index, %tokens_arg: index, %gw_arg: index, %img_w_arg: index, %pix: buffer, %x16: buffer, %scales: buffer) {
+  %rows = index.assume %rows_arg [range(%rows_arg, 1, $MAXROWS)] : index
+  %tokens = index.assume %tokens_arg [range(%tokens_arg, 1, $MAXROWS)] : index
+  %gw = index.assume %gw_arg [range(%gw_arg, 1, 1024)] : index
+  %img_w = index.assume %img_w_arg [range(%img_w_arg, 1, 16384)] : index
+  %r_id = kernel.workgroup.id<x> : index
+  %r = index.assume %r_id [lt(%r_id, %rows)] : index
+  %lid = kernel.workitem.id<x> : index
+  %lane = index.assume %lid [range(%lid, 0, 255)] : index
+  %zero = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c3 = index.constant 3 : index
+  %c256 = index.constant 256 : index
+  %cP = index.constant $P : index
+  %cPP = index.constant $PP : index
+  %cK = index.constant $K : index
+  %zf = scalar.constant 0.0 : f32
+  %one = scalar.constant 1.0 : f32
+  %live = index.cmp ult, %r, %tokens : index
+  %tlast = index.sub %tokens, %c1 : index
+  %tc = index.min %r, %tlast : index
+  %t = index.assume %tc [lt(%tc, %tokens)] : index
+$ORDER
+  %pix_n = index.constant 268435456 : index
+  %pv = buffer.view %pix[%zero] : buffer -> view<[%pix_n]xf32>
+  %xv = buffer.view %x16[%zero] : buffer -> view<[%rows]x$Kxf16>
+  %y0 = index.mul %py, %cP : index
+  %x0 = index.mul %px, %cP : index
+  scf.for %i = [%lane to %cK step %c256] {
+    %bi = index.assume %i [lt(%i, %cK)] : index
+    %v = scf.if %live -> (f32) {
+      %ch = index.div %bi, %cPP : index
+      %rr = index.rem %bi, %cPP : index
+      %ky = index.div %rr, %cP : index
+      %kx = index.rem %rr, %cP : index
+      %yy = index.add %y0, %ky : index
+      %xx = index.add %x0, %kx : index
+      %rowpix = index.mul %yy, %img_w : index
+      %pixel = index.add %rowpix, %xx : index
+      %el = index.madd %pixel, %c3, %ch : index
+      %bel = index.assume %el [lt(%el, %pix_n)] : index
+      %pval = view.load %pv[%bel] : view<[%pix_n]xf32> -> f32
+      scf.yield %pval : f32
+    } else {
+      scf.yield %zf : f32
+    }
+    %h = scalar.fptrunc %v : f32 to f16
+    view.store %h, %xv[%r, %bi] : f16, view<[%rows]x$Kxf16>
+  }
+  %first = index.cmp eq, %lane, %c0 : index
+  scf.if %first {
+    %s = scf.select %live, %one, %zf : f32
+    %sv = buffer.view %scales[%zero] : buffer -> view<[%rows]x2xf32>
+    view.store %s, %sv[%r, %c0] : f32, view<[%rows]x2xf32>
+    view.store %s, %sv[%r, %c1] : f32, view<[%rows]x2xf32>
+  }
+  kernel.return
+}
+''', NAME=name, MAXROWS=MAXROWS, P=P, PP=P * P, K=K, ORDER=order_code(order))
 
 # ---- pixel normalization: f32 [n] = (u8 / 255 - mean[c]) / std[c] * gain + shift (per family) ----
 def pixels(mean, std, scale2=False):

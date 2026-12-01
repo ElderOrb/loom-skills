@@ -3,7 +3,9 @@ sys.path.insert(0, __import__("os").path.dirname(__import__("os").path.dirname(_
 import gen_vision as G, vk_common as V
 d = __import__("os").environ.get("VISION_TEST_DIR", __import__("os").path.join(__import__("tempfile").gettempdir(), "loom_vision_tests")); __import__("os").makedirs(d, exist_ok=True); rng = np.random.default_rng(1); src = []; cases = []
 rs, s = G.row_scale(); src.append(s)
-for fmt, (M, K, N) in [("f16", (128, 768, 2304)), ("bf16", (64, 1536, 8960)), ("f32", (64, 64, 128))]:
+# gemm_edge (K % 64 != 0 or N % 64 != 0): the SigLIP FFN shapes, a small partial tile both ways, bf16
+for fmt, (M, K, N) in [("f16", (128, 768, 2304)), ("bf16", (64, 1536, 8960)), ("f32", (64, 64, 128)),
+                       ("f16", (128, 1152, 4304)), ("f16", (128, 4304, 1152)), ("f16", (64, 80, 100)), ("bf16", (64, 1040, 72))]:
     nm, s = G.gemm(fmt, K, N); src.append(s)
     x = (rng.standard_normal((M, K)) * (100 if fmt == "bf16" else 1)).astype(np.float32); x[M - 7:] = 0   # padded rows
     w = rng.standard_normal((N, K)).astype(np.float32) * 0.05
