@@ -1215,6 +1215,259 @@ def shuffle(E, m):
 }
 ''', NAME=name, E=E, M=m, MM=MM, EO=E * MM, MAXROWS=MAXROWS)
 
+def attention_seg_wmma(D, NH, S, scale, qseg, kseg, KB=32):
+    """attention_seg_lds (non-causal block-diagonal attention, segments of qseg queries over kseg keys) on the WMMA pipe:
+    a workgroup of 4 waves takes 64 queries of one segment and one head (16 per wave). Q (scaled, f16, head dims padded to
+    DP = 16 * ceil(D / 16) with zeros) stays in 16x16 A fragments; per block of KB keys the workgroup stages K (f16, rows =
+    keys) and V^T (f16, rows = head dims) in workgroup memory, each wave computes its 16 x KB scores with WMMA, lanes 0-15
+    run the online softmax of one query row each (P in f16, the rescale factor broadcast through a 16 x 16 tile read back as
+    a result fragment), and O += P V^T with WMMA. Same launch ABI as attention_seg_lds; qseg % 64 == 0, kseg % KB == 0.
+    granite4_vision SigLIP tiles (D 72, 16 heads, 576 x 576): 2.6 ms per layer on attention_seg_lds (5 tiles)."""
+    assert qseg % 64 == 0 and kseg % KB == 0 and KB % 16 == 0 and D % 8 == 0
+    DP = -(-D // 16) * 16; ND = DP // 16; NK = KB // 16; QW = DP + 8; KW = KB + 8
+    name = f"v_attn_{D}x{NH}_s{S}_seg{qseg}x{kseg}_wmma{KB}"
+    L = [T('''kernel.def export("$NAME") @$NAME(%tokens: index) {
+  %c1 = index.constant 1 : index
+  %c64 = index.constant 64 : index
+  %c63 = index.constant 63 : index
+  %t_up = index.add %tokens, %c63 : index
+  %blocks = index.div %t_up, %c64 : index
+  %heads = index.constant $NH : index
+  %c128 = index.constant 128 : index
+  kernel.launch.config workgroups(%blocks, %heads, %c1) workgroup_size(%c128, %c1, %c1) : index
+} launch(%tokens_arg: index, %gw_arg: index, %q: buffer, %k: buffer, %v: buffer, %o: buffer) {
+  %tokens = index.assume %tokens_arg [range(%tokens_arg, 1, $MAXROWS)] : index
+  %blk = kernel.workgroup.id<x> : index
+  %h_id = kernel.workgroup.id<y> : index
+  %h = index.assume %h_id [range(%h_id, 0, $NHM1)] : index
+  %wid = kernel.workitem.id<x> : index
+  %workitem = index.assume %wid [range(%wid, 0, 127)] : index
+  %subgroup = kernel.subgroup.id : index
+  %wave = index.assume %subgroup [range(%subgroup, 0, 3)] : index
+  %lane_id = kernel.subgroup.lane.id : index
+  %lane = index.assume %lane_id [range(%lane_id, 0, 31)] : index
+  %zero = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %c64 = index.constant 64 : index
+  %c128 = index.constant 128 : index
+  %cD = index.constant $D : index
+  %cDP = index.constant $DP : index
+  %cqs = index.constant $QSEG : index
+  %cks = index.constant $KSEG : index
+  %ckb = index.constant $KB : index
+  %zf = scalar.constant 0.0 : f32
+  %one = scalar.constant 1.0 : f32
+  %neg_big = scalar.constant -3.0e38 : f32
+  %scale = scalar.constant $SCALE : f32
+  %lane_row = index.rem %lane, %c16 : index
+  %wave_row = index.mul %wave, %c16 : index
+  %qbase = index.mul %blk, %c64 : index
+  %seg = index.div %qbase, %cqs : index
+  %kbeg = index.mul %seg, %cks : index
+  %qs_m1 = index.constant $QSEGM1 : index
+  %nseg0 = index.add %tokens, %qs_m1 : index
+  %nseg = index.div %nseg0, %cqs : index
+  %kvn0 = index.mul %nseg, %cks : index
+  %kvn = index.assume %kvn0 [range(%kvn0, 1, $KVMAX)] : index
+  %tlast = index.sub %tokens, %c1 : index
+  %hcol = index.mul %h, %cD : index
+  %qv = buffer.view %q[%zero] : buffer -> view<[%tokens]x$Sxf32>
+  %kv = buffer.view %k[%zero] : buffer -> view<[%kvn]x$Sxf32>
+  %vv = buffer.view %v[%zero] : buffer -> view<[%kvn]x$Sxf32>
+  %qs_bytes = index.constant $QSB : offset
+  %qs_b = buffer.alloca<workgroup> align(16) %qs_bytes : buffer
+  %q_stage_view = buffer.view %qs_b[%zero] : buffer -> view<64x$QWxf16>
+  %ks_bytes = index.constant $KSB : offset
+  %ks_b = buffer.alloca<workgroup> align(16) %ks_bytes : buffer
+  %k_stage_view = buffer.view %ks_b[%zero] : buffer -> view<$KBx$QWxf16>
+  %vs_bytes = index.constant $VSB : offset
+  %vs_b = buffer.alloca<workgroup> align(16) %vs_bytes : buffer
+  %v_stage_view = buffer.view %vs_b[%zero] : buffer -> view<$DPx$KWxf16>
+  %ss_bytes = index.constant $SSB : offset
+  %ss_b = buffer.alloca<workgroup> align(16) %ss_bytes : buffer
+  %s_view = buffer.view %ss_b[%zero] : buffer -> view<64x$KBxf32>
+  %ps_bytes = index.constant $PSB : offset
+  %ps_b = buffer.alloca<workgroup> align(16) %ps_bytes : buffer
+  %p_view = buffer.view %ps_b[%zero] : buffer -> view<64x$KWxf16>
+  %as_bytes = index.constant 4096 : offset
+  %as_b = buffer.alloca<workgroup> align(16) %as_bytes : buffer
+  %a_view = buffer.view %as_b[%zero] : buffer -> view<64x16xf32>
+  // Q: 64 rows x DP (scaled, f16, zero past D and past the last token); thread t: row t/2, 8-wide chunks of its half
+  %qrow_l = index.div %workitem, %c2 : index
+  %qhalf = index.rem %workitem, %c2 : index
+  %qrow_g = index.add %qbase, %qrow_l : index
+  %qlive = index.cmp ult, %qrow_g, %tokens : index
+  %qrc = index.min %qrow_g, %tlast : index
+  %qr = index.assume %qrc [lt(%qrc, %tokens)] : index
+  %scv = vector.splat %scale : vector<8xf32>
+  %z8 = vector.splatf 0.0 : vector<8xf32>
+  %z8h = vector.splatf 0.0 : vector<8xf16>''', NAME=name, NH=NH, NHM1=NH - 1, MAXROWS=MAXROWS, D=D, DP=DP, QSEG=qseg, QSEGM1=qseg - 1,
+             KSEG=kseg, KB=KB, SCALE=repr(float(scale)), KVMAX=MAXROWS * 8, S=S, QW=QW, KW=KW, QSB=64 * QW * 2, KSB=KB * QW * 2,
+             VSB=DP * KW * 2, SSB=64 * KB * 4, PSB=64 * KW * 2)]
+    # Q staging: the row's DP/8 chunks split between the two threads of the row
+    for g in range(DP // 8):
+        own = g % 2
+        c = 8 * g
+        load = (f'''    %qc{g} = index.constant {c} : index
+    %qca{g} = index.add %hcol, %qc{g} : index
+    %qcb{g} = index.assume %qca{g} [range(%qca{g}, 0, {S - 8})] : index
+    %qx{g} = vector.load %qv[%qr, %qcb{g}] : view<[%tokens]x{S}xf32> -> vector<8xf32>
+    %qy{g} = vector.mulf %qx{g}, %scv : vector<8xf32>
+    %qz{g} = scf.select %qlive, %qy{g}, %z8 : vector<8xf32>
+    %qh{g} = vector.fptrunc %qz{g} : vector<8xf32> to vector<8xf16>''' if c < D else f"    %qh{g} = vector.addf %z8h, %z8h : vector<8xf16>")
+        L.append(f'''  %qsel{g} = index.constant {own} : index
+  %qmine{g} = index.cmp eq, %qhalf, %qsel{g} : index
+  scf.if %qmine{g} {{
+{load}
+    %qd{g} = index.constant {c} : index
+    vector.store %qh{g}, %q_stage_view[%qrow_l, %qd{g}] : vector<8xf16>, view<64x{QW}xf16>
+  }}''')
+    L.append("  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)")
+    for d in range(ND):
+        L.append(f'''  %fd{d} = index.constant {16 * d} : index
+  %qf{d} = vector.fragment.load<lhs> %q_stage_view[%wave_row, %fd{d}] shape [%c16, %c16] : view<64x{QW}xf16> -> vector<16xf16>''')
+    L.append('''  %zero8 = vector.splatf 0.0 : vector<8xf32>
+  %init = vector.fragment<init> %zero8 shape [%c16, %c16] : vector<8xf32>
+  %srow = index.add %wave_row, %lane_row : index
+  %soft = index.cmp ult, %lane, %c16 : index''')
+    oacc = [f"%o{d}" for d in range(ND)]
+    otypes = ", ".join(["vector<8xf32>"] * ND)
+    L.append(f'''  %m_f, %l_f, {", ".join(a + "_f" for a in oacc)} = scf.for %kc = [%c0 to %cks step %ckb](%m_c = %neg_big : f32, %l_c = %zf : f32, {", ".join(a + "_c = %init : vector<8xf32>" for a in oacc)}) -> (f32, f32, {otypes}) {{
+    // stage K (rows = keys, DP wide) and V^T (rows = head dims, KB wide): thread t takes key t % KB, 8-wide chunks
+    %kr0 = index.add %kbeg, %kc : index''')
+    nchunk = DP // 8; per = KB * nchunk
+    L.append(f'''    %cper = index.constant {per} : index
+    scf.for %i = [%workitem to %cper step %c128] {{
+      %bi = index.assume %i [lt(%i, %cper)] : index
+      %key = index.rem %bi, %ckb : index
+      %bkey = index.assume %key [lt(%key, %ckb)] : index
+      %chunk = index.div %bi, %ckb : index
+      %col0 = index.mul %chunk, %c8 : index
+      %col = index.assume %col0 [range(%col0, 0, {DP - 8})] : index
+      %sr1 = index.add %kr0, %bkey : index
+      %sr = index.assume %sr1 [lt(%sr1, %kvn)] : index
+      %inside = index.cmp ult, %col, %cD : index
+      %kx, %vx = scf.if %inside -> (vector<8xf32>, vector<8xf32>) {{
+        %bc = index.assume %col [range(%col, 0, {D - 8})] : index
+        %sc0 = index.add %hcol, %bc : index
+        %scl = index.assume %sc0 [range(%sc0, 0, {S - 8})] : index
+        %kx0 = vector.load %kv[%sr, %scl] : view<[%kvn]x{S}xf32> -> vector<8xf32>
+        %vx0 = vector.load %vv[%sr, %scl] : view<[%kvn]x{S}xf32> -> vector<8xf32>
+        scf.yield %kx0, %vx0 : vector<8xf32>, vector<8xf32>
+      }} else {{
+        scf.yield %z8, %z8 : vector<8xf32>, vector<8xf32>
+      }}
+      %kh = vector.fptrunc %kx : vector<8xf32> to vector<8xf16>
+      vector.store %kh, %k_stage_view[%bkey, %col] : vector<8xf16>, view<{KB}x{QW}xf16>''')
+    L.append("      %vxh = vector.fptrunc %vx : vector<8xf32> to vector<8xf16>")
+    for e in range(8):
+        L.append(f'''      %vr{e}a = index.constant {e} : index
+      %vh{e} = vector.extract %vxh[%vr{e}a] : vector<8xf16> -> f16
+      %vr{e} = index.add %col, %vr{e}a : index
+      %bvr{e} = index.assume %vr{e} [range(%vr{e}, 0, {DP - 1})] : index
+      view.store %vh{e}, %v_stage_view[%bvr{e}, %bkey] : f16, view<{DP}x{KW}xf16>''')
+    L.append("    }\n    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)")
+    # scores: 16 x KB per wave
+    for n in range(NK):
+        cur = "%init"
+        for d in range(ND):
+            L.append(f'''    %kb{n}_{d}_r = index.constant {16 * n} : index
+    %kb{n}_{d}_row = index.add %kb{n}_{d}_r, %lane_row : index
+    %rk{n}{d} = vector.load %k_stage_view[%kb{n}_{d}_row, %fd{d}] : view<{KB}x{QW}xf16> -> vector<16xf16>
+    %rhk{n}{d} = vector.fragment<rhs> %rk{n}{d} shape [%c16, %c16] : vector<16xf16>
+    %sa{n}_{d} = vector.mma %qf{d}, %rhk{n}{d}, {cur} : vector<16xf16>, vector<16xf16>, vector<8xf32>''')
+            cur = f"%sa{n}_{d}"
+        L.append(f'''    %sc{n} = index.constant {16 * n} : index
+    vector.fragment.store<result> {cur}, %s_view[%wave_row, %sc{n}] shape [%c16, %c16] : vector<8xf32>, view<64x{KB}xf32>''')
+    L.append("    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)")
+    # online softmax: lane r < 16 owns query row wave_row + r
+    nv = KB // 8
+    L.append(f'''    %m_n, %l_n = scf.if %soft -> (f32, f32) {{''')
+    for j in range(nv):
+        L.append(f'''      %sj{j}c = index.constant {8 * j} : index
+      %sv{j} = vector.load %s_view[%srow, %sj{j}c] : view<64x{KB}xf32> -> vector<8xf32>
+      %mx{j} = vector.reduce<maxnumf> %sv{j}, %neg_big : vector<8xf32>, f32''')
+    mprev = "%m_c"
+    for j in range(nv):
+        L.append(f"      %mm{j} = scalar.maxnumf {mprev}, %mx{j} : f32"); mprev = f"%mm{j}"
+    L.append(f'''      %dm = scalar.subf %m_c, {mprev} : f32
+      %alpha = scalar.expf<afn> %dm : f32
+      %mv = vector.splat {mprev} : vector<8xf32>''')
+    lprev = None
+    for j in range(nv):
+        L.append(f'''      %sh{j} = vector.subf %sv{j}, %mv : vector<8xf32>
+      %pe{j} = vector.expf<afn> %sh{j} : vector<8xf32>
+      %ps{j} = vector.reduce<addf> %pe{j}, %zf : vector<8xf32>, f32
+      %ph{j} = vector.fptrunc %pe{j} : vector<8xf32> to vector<8xf16>
+      vector.store %ph{j}, %p_view[%srow, %sj{j}c] : vector<8xf16>, view<64x{KW}xf16>''')
+        L.append(f"      %ls{j} = scalar.addf {lprev or '%zf'}, %ps{j} : f32"); lprev = f"%ls{j}"
+    L.append(f'''      %lsc = scalar.mulf %l_c, %alpha : f32
+      %lnew = scalar.addf %lsc, {lprev} : f32
+      %al16 = vector.splat %alpha : vector<16xf32>
+      vector.store %al16, %a_view[%srow, %c0] : vector<16xf32>, view<64x16xf32>
+      scf.yield {mprev}, %lnew : f32, f32
+    }} else {{
+      scf.yield %m_c, %l_c : f32, f32
+    }}
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    %alf = vector.fragment.load<result> %a_view[%wave_row, %c0] shape [%c16, %c16] : view<64x16xf32> -> vector<8xf32>''')
+    for n in range(NK):
+        L.append(f'''    %pk{n} = index.constant {16 * n} : index
+    %pf{n} = vector.fragment.load<lhs> %p_view[%wave_row, %pk{n}] shape [%c16, %c16] : view<64x{KW}xf16> -> vector<16xf16>''')
+    outs = []
+    for d in range(ND):
+        L.append(f"    %os{d} = vector.mulf %o{d}_c, %alf : vector<8xf32>")
+        cur = f"%os{d}"
+        for n in range(NK):
+            L.append(f'''    %vt{d}_{n}_r = index.constant {16 * d} : index
+    %vt{d}_{n}_row = index.add %vt{d}_{n}_r, %lane_row : index
+    %rv{d}{n} = vector.load %v_stage_view[%vt{d}_{n}_row, %pk{n}] : view<{DP}x{KW}xf16> -> vector<16xf16>
+    %rhv{d}{n} = vector.fragment<rhs> %rv{d}{n} shape [%c16, %c16] : vector<16xf16>
+    %oa{d}_{n} = vector.mma %pf{n}, %rhv{d}{n}, {cur} : vector<16xf16>, vector<16xf16>, vector<8xf32>''')
+            cur = f"%oa{d}_{n}"
+        outs.append(cur)
+    L.append(f'''    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    scf.yield %m_n, %l_n, {", ".join(outs)} : f32, f32, {otypes}
+  }}
+  // 1 / l per row, then each 16 x 16 output tile through the wave's rows of the factor tile, columns < D, rows < tokens
+  scf.if %soft {{
+    %invl = scalar.divf %one, %l_f : f32
+    %inv16 = vector.splat %invl : vector<16xf32>
+    vector.store %inv16, %a_view[%srow, %c0] : vector<16xf32>, view<64x16xf32>
+  }}
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  %invf = vector.fragment.load<result> %a_view[%wave_row, %c0] shape [%c16, %c16] : view<64x16xf32> -> vector<8xf32>
+  %ov = buffer.view %o[%zero] : buffer -> view<[%tokens]x{S}xf32>
+  %orow_l = index.div %lane, %c2 : index
+  %ohalf = index.rem %lane, %c2 : index
+  %ocol = index.mul %ohalf, %c8 : index
+  %orow_w = index.add %wave_row, %orow_l : index
+  %orow_g = index.add %qbase, %orow_w : index
+  %olive = index.cmp ult, %orow_g, %tokens : index''')
+    for d in range(ND):
+        L.append(f'''  %of{d} = vector.mulf %o{d}_f, %invf : vector<8xf32>
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  vector.fragment.store<result> %of{d}, %a_view[%wave_row, %c0] shape [%c16, %c16] : vector<8xf32>, view<64x16xf32>
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  %oc{d}a = index.constant {16 * d} : index
+  %oc{d} = index.add %oc{d}a, %ocol : index
+  %ocl{d} = index.cmp ult, %oc{d}, %cD : index
+  %ok{d} = scalar.andi %olive, %ocl{d} : i1
+  scf.if %ok{d} {{
+    %ox{d} = vector.load %a_view[%orow_w, %ocol] : view<64x16xf32> -> vector<8xf32>
+    %obr{d} = index.assume %orow_g [lt(%orow_g, %tokens)] : index
+    %ogc{d}a = index.add %hcol, %oc{d} : index
+    %ogc{d} = index.assume %ogc{d}a [range(%ogc{d}a, 0, {S - 8})] : index
+    vector.store %ox{d}, %ov[%obr{d}, %ogc{d}] : vector<8xf32>, view<[%tokens]x{S}xf32>
+  }}''')
+    L.append("  kernel.return\n}\n")
+    src = "\n".join(l for l in L if l)
+    return name, _rdna4.with_twins(src)
+
 def attention_seg_lds(D, NH, S, scale, qseg, kseg, QB=64, KB=32):
     """attention(..., qseg, kseg) for long segments (granite4_vision: 576-patch tiles): a workgroup of QB lanes takes QB
     queries of one segment and one head (a query per lane), and the segment's keys and values pass through workgroup

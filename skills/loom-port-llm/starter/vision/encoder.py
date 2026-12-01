@@ -286,7 +286,9 @@ def _granite(p, c, lin, norm, add):
         norm("h", "x", "T", E, "ln", b + "ln1.weight", b + "ln1.bias")
         for nm, buf in (("attn_q", "q"), ("attn_k", "k"), ("attn_v", "v")):
             lin("x", E, E, b + nm + ".weight", buf, "T", bias=b + nm + ".bias")
-        ak = p.k(G.attention_seg_lds(D, NH, E, D ** -0.5, n, n) if n % 64 == 0 else G.attention(D, NH, E, 0, 0, 0, D ** -0.5, qseg=n, kseg=n))
+        wm = n % 64 == 0 and os.environ.get("VISION_ATTN_WMMA", "1") != "0"   # the WMMA segment attention (VISION_ATTN_WMMA=0: the scalar one)
+        ak = p.k(G.attention_seg_wmma(D, NH, E, D ** -0.5, n, n) if wm else G.attention_seg_lds(D, NH, E, D ** -0.5, n, n) if n % 64 == 0
+                 else G.attention(D, NH, E, 0, 0, 0, D ** -0.5, qseg=n, kseg=n))
         p.launch(ak, [S("T")], [S("T"), S("gw"), B("q"), B("k"), B("v"), B("o")])
         lin("o", E, E, b + "attn_out.weight", "a", "T", bias=b + "attn_out.bias"); add("h", "a", "T", E)
         norm("h", "x", "T", E, "ln", b + "ln2.weight", b + "ln2.bias")
