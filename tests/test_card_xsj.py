@@ -595,7 +595,7 @@ class XsjEvidence(unittest.TestCase):
             publish_package.main(args)
         api.upload_folder.assert_called_once()
         self.assertEqual(api.upload_folder.call_args.kwargs["parent_commit"], parent)
-        self.assertEqual(api.upload_folder.call_args.kwargs["allow_patterns"], list(publish_package.CARD))
+        self.assertEqual(api.upload_folder.call_args.kwargs["allow_patterns"], [*publish_package.CARD, publish_package.STATS])
 
 
 if __name__ == "__main__":
