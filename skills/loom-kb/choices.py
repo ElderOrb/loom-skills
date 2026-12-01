@@ -220,8 +220,9 @@ CHOICE("decode.attn.kv_once.d64", "bool", False, "ATTN_GQA_D64", rows=["decode_3
 CHOICE("decode.attn.kv_once.keep_span", "bool", False, "ATTN_GQA_MT", rows=["decode_32k", "decode_2k"], kernels=["g_attention_split"],
        from_pr="loom-skills#1711", experiment=True,
        doc="Non-drafting packages with the K/V-once body keep the multi-token span path too (Granite: no gain, run 46567993336).")
-CHOICE("decode.attn.kv_once.block_keys", "int", 8, "ATTN_GQA_U", rows=["decode_32k"], kernels=["g_attention_split"],
-       doc="Keys per block of the K/V-once body (Qwen3-30B-A3B kv4 35.2 -> 36.5 tok/s vs 16).")
+CHOICE("decode.attn.kv_once.block_keys", "int", 8, "ATTN_GQA_U", per_target=True, rows=["decode_32k"], kernels=["g_attention_split"],
+       doc="Keys per block of the K/V-once body (Qwen3-30B-A3B kv4 35.2 -> 36.5 tok/s vs 16). Per target: the gfx12 twin reads "
+           "ATTN_GQA_U__RDNA4 (the head_dim-256 body spills inside its key loop on hrx-loom 0.3.0 at 8, not at 4).")
 CHOICE("decode.attn.span.tokens", "int", 4, "ATTN_MT", rows=["decode_32k", "decode_2k"], kernels=["g_attention_split"],
        doc="Verify-span tokens per wave (gen_llm.multi_token_split).")
 CHOICE("decode.attn.span.from_pos", "int", 1024, "ATTN_MT_FROM", rows=["decode_32k", "decode_2k"],

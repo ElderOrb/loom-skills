@@ -113,14 +113,22 @@ def moe_wscale_case(save, rng, k):
 
 
 def moe_combine_case(save, rng, k):
-    """g_moe_combine: y = sum_k wts[k] * ys[k] (the experts' outputs)."""
+    """g_moe_combine: y = sum_k wts[k] * ys[k] (the experts' outputs). The shared-gated form (gen_moe.shared_gated: an %sg
+    argument) scales the shared experts' output already in y by the token's gate first: y = sg * y + sum_k wts[k] * ys[k]."""
     KU, W = _view(k, "ys")
     T = 3
     ys = rng.standard_normal((T, KU, W)).astype(np.float32)
     wts = rng.random((T, KU)).astype(np.float32)
-    y = (wts[:, :, None].astype(np.float64) * ys).sum(1).astype(np.float32)
+    y = (wts[:, :, None].astype(np.float64) * ys).sum(1)
     c = _Case("moe_combine", save)
-    c.launch("g_moe_combine", ["%t"], [c.lit("t", T), c.inp("ys", ys), c.inp("wts", wts), c.out("y", y, close="1.0e-5")])
+    args = [c.lit("t", T), c.inp("ys", ys), c.inp("wts", wts)]
+    if "%sg: buffer" in k:
+        sg = rng.random(T).astype(np.float32)
+        y0 = rng.standard_normal((T, W)).astype(np.float32)
+        args += [c.inp("sg", sg), c.out("y", (sg[:, None].astype(np.float64) * y0 + y).astype(np.float32), init=y0, close="1.0e-5")]
+    else:
+        args.append(c.out("y", y.astype(np.float32), close="1.0e-5"))
+    c.launch("g_moe_combine", ["%t"], args)
     return c.text()
 
 

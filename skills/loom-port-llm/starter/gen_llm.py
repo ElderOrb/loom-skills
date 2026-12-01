@@ -3298,7 +3298,7 @@ def multi_token_split(text, P, U, T, until=None):
     return text[:a] + k + "\n".join(m) + text[b:]
 
 
-def gqa_split(text, P, S):
+def gqa_split(text, P, S, twin=False):
     """Decode split kernel that loads each key's K and V once for all G query heads of its KV head. The per-head kernel gave
     every query head its own wave (G waves read the same K/V rows through the cache: kv8 reached ~180 GB/s, kv4 ~80). Here
     wave w of workgroup z is split slot k = z * G + w of the same layout (same key range, same 16-key blocks, same
@@ -3306,7 +3306,7 @@ def gqa_split(text, P, S):
     over it. The partial buffers and the combine kernel are unchanged. It has G times fewer waves and G times more work
     per wave, which loses at short context (kv8, nodraft: decode -3 %, 2k -1.5 %, 4 streams -2 %) and wins at long (32k
     +14 %): contexts with fewer than ATTN_GQA_FROM visible keys run the per-head body that stays in the else branch."""
-    U = min(attn_rules.GQA_U, UNROLL)   # keys per block of this body (8: the K/V rows in flight for G heads fit the registers)
+    U = min(attn_rules.gqa_u(twin), UNROLL)   # keys per block of this body (8: the K/V rows in flight for G heads fit the registers)
     a = text.index(f'kernel.def export("{P}_attention_split")')
     b = text.index(f'kernel.def export("{P}_attention_combine")', a)
     k = text[a:b]
@@ -3721,7 +3721,7 @@ kernel.def export("{P}_attention_combine") @{P}_attention_combine(%tokens: index
 """
     gqa_on = P == "g" and attn_rules.gqa(gen_draft.enabled(), seg_tokens(), D, twin) and attn_rules.paged(U) and attn_rules.butterfly(U)
     if gqa_on:
-        text = gqa_split(text, P, S)
+        text = gqa_split(text, P, S, twin)
     if P == "g" and attn_rules.multi_token(U, KVH) and (not gqa_on or gen_draft.enabled() or attn_rules.GQA_MT):   # nodraft + K/V-once body: no spans (ATTN_GQA_MT=1: keep it)
         text = multi_token_split(text, P, U, ATTN_MT, attn_rules.ATTN_GQA_FROM - 1 if gqa_on else None)   # gqa body from visible = ATTN_GQA_FROM, i.e. position FROM - 1
     if P == "g" and D == 64 and pa and ILP == 1 and not gqa_on and not attn_rules.multi_token(U, KVH):
