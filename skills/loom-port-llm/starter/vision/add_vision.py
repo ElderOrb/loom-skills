@@ -15,6 +15,7 @@ MARKERS = {
     "qwen3vl_merger": ("<|vision_start|>", "<|vision_end|>"),
     "qwen2.5vl_merger": ("<|vision_start|>", "<|vision_end|>"),
     "muse-glimmer": ("<|image_start|>", "<|image_end|>"),
+    "granite4_vision": ("", "\n"),   # mtmd: no begin marker, a newline after the embeddings
 }
 # Kits whose chat program renders whole conversations: image requests use the generic per-message renderer;
 # the generation prompt and the output parser's first state come from (generic state -> kit state map) or
@@ -89,7 +90,19 @@ def main():
             sys.exit(f"STOP: the projector has {len(vc['deepstack'])} deepstack layers of width {vc['out']}, "
                      f"the text model {arch}.n_deepstack_layers = {n} and hidden {cfg['hidden']}")
         block["deepstack"] = n
-    fmt = (cfg.get("chat") or {}).get("call_format")
+    if fam == encoder.GRANITE:   # one slice per QFormer block; the text model adds slice k before layer il where
+        # {arch}.deepstack_mapping[il] = k (il > 0; slice 0 is the input row): llama.cpp granite.cpp
+        import gguf
+        f = gguf.GGUFReader(cfg["gguf"]).fields.get(f"{cfg.get('arch', '')}.deepstack_mapping")
+        mapping = [int(f.parts[i][0]) for i in f.data] if f is not None else []
+        pairs = [[il - 1, k] for il, k in enumerate(mapping) if il > 0 and k >= 0]
+        nb = vc["out_row"] // vc["out"]
+        if sorted(k for _, k in pairs) != list(range(1, nb)) or vc["out"] != cfg["hidden"]:
+            sys.exit(f"STOP: the projector has {nb} slices of width {vc['out']}; the text model's deepstack_mapping "
+                     f"{mapping} and hidden {cfg['hidden']} do not use slices 1..{nb - 1} once each")
+        block["deepstack"] = nb - 1
+        block["deepstack_map"] = pairs   # [after trunk layer, slice]
+    fmt =(cfg.get("chat") or {}).get("call_format")
     if fmt in END_STATES:
         block["end_states"] = END_STATES[fmt]
     cfg["vision"] = block

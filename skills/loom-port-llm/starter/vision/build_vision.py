@@ -24,9 +24,13 @@ def _sub(text, old, new, count=1):
 
 def patch_control(text, custom_chat, vcfg, vc):
     """vc: encoder config (encoder.config). Returns the patched control program."""
-    fam = vc["family"]; F = PP.FAMILY[fam]
-    geo = GCV.geometry(fam, vc["patch"], F["merge"], F["tokens"][0], F["tokens"][1], F["half_even"])
-    fn = "generic_chat_message" if custom_chat else "chat_message"
+    fam = vc["family"]
+    if fam == EN.GRANITE:   # llava-next anyres: canvas + content + unpadded grid from the candidate resolutions
+        geo = GCV.geometry_anyres(vc["pinpoints"], vc["tile"], vc["out_side"]); extra_meta = GCV.ANYRES_META
+    else:
+        F = PP.FAMILY[fam]; extra_meta = ()
+        geo = GCV.geometry(fam, vc["patch"], F["merge"], F["tokens"][0], F["tokens"][1], F["half_even"])
+    fn ="generic_chat_message" if custom_chat else "chat_message"
     # 1. content: text parts + image markers (llama.cpp's join) instead of text-only parts
     text = _sub(text, '''  %raw_text = scf.if %has_parts -> (buffer) {
     %joined = func.call @text_parts(%content, %parts, %part_count) : (buffer, buffer, i64) -> (buffer)
@@ -146,7 +150,7 @@ func.def public @chat_end(%state: i64) -> (buffer, i64) {{
 '''
     # 5. image limits: 4 images of up to 4096 x 4096
     text = _sub(text, "  %compressed_bytes = scalar.constant 1048576 : i64", "  %compressed_bytes = scalar.constant 67108864 : i64")
-    text += GCV.chat_lib(vcfg["img_begin"], vcfg["img_end"], geo)
+    text += GCV.chat_lib(vcfg["img_begin"], vcfg["img_end"], geo, extra_meta)
     if vcfg.get("mrope"):
         text = mrope_control(text, vc["patch"] * F["merge"])
     return text
@@ -154,17 +158,29 @@ func.def public @chat_end(%state: i64) -> (buffer, i64) {{
 
 def write_component(pkg, card, vcfg, vc, max_rows=None):
     """Writes program/vision_*.loom, links the mmproj, adds the image component to the card."""
-    fam = vc["family"]; F = PP.FAMILY[fam]; f = vc["patch"] * F["merge"]
-    max_rows = max_rows or F["tokens"][1]
+    fam = vc["family"]
     prog = os.path.join(pkg, "program")
     open(os.path.join(prog, "vision_encoder.loom"), "w").write(GC.encoder_program(vc))
-    # default stage size (cold preparation compiles one): a square of the median token budget
-    side = int(round((F["tokens"][1] ** 0.5) / 2)) * f
-    open(os.path.join(prog, "vision_prepare.loom"), "w").write(GC.prepare_program(vc, (side, side), vc["out_row"], max_rows))
-    open(os.path.join(prog, "vision_stages.loom"), "w").write(GC.stages_library())
-    # scratch at the largest size (bytes), for the memory forecast
-    T = max_rows * F["merge"] ** 2; Tp = -(-T // 256) * 256; Mp = -(-max_rows // 64) * 64
-    scratch = sum((Tp if r == "Tp" else Mp) * w * b for r, w, b in EN.buffer_exprs(vc).values()) + 4096 * (f * max_rows ** 0.5 + 64) * 3 * 2
+    if fam == EN.GRANITE:   # anyres: rows and scratch from the largest candidate grid (plus the overview tile)
+        max_rows = max_rows or EN.granite_max_rows(vc)
+        g = PP.anyres_geometry(2 * vc["tile"], 2 * vc["tile"], vc["pinpoints"], vc["tile"], vc["out_side"])   # default stage: a 2 x 2 grid
+        extra = list(g["content"]) + list(g["unpad"][:2])
+        open(os.path.join(prog, "vision_prepare.loom"), "w").write(GC.prepare_program(vc, g["canvas"], vc["out_row"], max_rows, extra))
+        tiles = 1 + max((w // vc["tile"]) * (h // vc["tile"]) for w, h in vc["pinpoints"]); side = vc["tile"] // vc["patch"]
+        T = tiles * side * side; Tp = -(-T // 256) * 256; M = tiles * vc["out_side"] ** 2; Mp = -(-M // 64) * 64
+        canvas = max(w * h for w, h in vc["pinpoints"]); widest = max(w for w, _ in vc["pinpoints"])
+        scratch = sum((Tp if r == "Tp" else Mp) * w * b for r, w, b in EN.buffer_exprs(vc).values()) \
+            + 4096 * widest * 3 + canvas * 3 + tiles * vc["tile"] ** 2 * 3 * 5 + vc["tile"] ** 2 * 3
+    else:
+        F = PP.FAMILY[fam]; f = vc["patch"] * F["merge"]
+        max_rows = max_rows or F["tokens"][1]
+        # default stage size (cold preparation compiles one): a square of the median token budget
+        side = int(round((F["tokens"][1] ** 0.5) / 2)) * f
+        open(os.path.join(prog, "vision_prepare.loom"), "w").write(GC.prepare_program(vc, (side, side), vc["out_row"], max_rows))
+        # scratch at the largest size (bytes), for the memory forecast
+        T = max_rows * F["merge"] ** 2; Tp = -(-T // 256) * 256; Mp = -(-max_rows // 64) * 64
+        scratch = sum((Tp if r == "Tp" else Mp) * w * b for r, w, b in EN.buffer_exprs(vc).values()) + 4096 * (f * max_rows ** 0.5 + 64) * 3 * 2
+    open(os.path.join(prog, "vision_stages.loom"), "w").write(GC.stages_library(vc))
     open(os.path.join(prog, "vision_control.loom"), "w").write(GC.control_program(vc, vc["out_row"], max_rows, int(scratch)))
     if vcfg.get("source") == "safetensors":   # the tower's tensors are in the checkpoint files the package already links (no projector file)
         files = [{"path": f"parameter/{n}", "format": "safetensors"} for n in vcfg["parameter_files"]]

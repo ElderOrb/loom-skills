@@ -3,6 +3,122 @@ and marker-aware prepare_input. Appended to control.loom by build.py when the co
 
 def hexs(s): return s.encode().hex()
 
+# llava-next anyres (granite4_vision): @vision_geometry returns these metadata words after (canvas w, canvas h, rows)
+ANYRES_META = ("content_w", "content_h", "unpad_w", "unpad_h")
+
+def geometry_anyres(pinpoints, tile, out_side):
+    """@vision_geometry(w, h) -> (canvas w, canvas h, rows, content w, content h, unpadded grid w, unpadded grid h): llama.cpp's
+    select_best_resolution over the candidates (F32 scale, truncated sizes), the PAD_CEIL content size inside the canvas,
+    and mtmd_anyres_unpad (F32 aspect compare, F64 floor) of the out_side-per-tile token grid (preprocess.anyres_geometry)."""
+    L = ['''func.def @vision_geometry(%w: i32, %h: i32) -> (i32, i32, i32, i32, i32, i32, i32) {
+  %wf = scalar.uitofp %w : i32 to f32
+  %hf = scalar.uitofp %h : i32 to f32
+  %area = scalar.muli %w, %h : i32
+  %b_w0 = scalar.constant 0 : i32
+  %b_h0 = scalar.constant 0 : i32
+  %b_e0 = scalar.constant 0 : i32
+  %b_x0 = scalar.constant 2147483647 : i32''']
+    for i, (cw, ch) in enumerate(pinpoints):
+        j = i + 1
+        L.append(f'''  %cwf{j} = scalar.constant {float(cw)} : f32
+  %chf{j} = scalar.constant {float(ch)} : f32
+  %sw{j} = scalar.divf %cwf{j}, %wf : f32
+  %sh{j} = scalar.divf %chf{j}, %hf : f32
+  %sl{j} = scalar.cmpf olt, %sw{j}, %sh{j} : f32
+  %s{j} = scf.select %sl{j}, %sw{j}, %sh{j} : f32
+  %twf{j} = scalar.mulf %wf, %s{j} : f32
+  %thf{j} = scalar.mulf %hf, %s{j} : f32
+  %tw{j} = scalar.fptoui %twf{j} : f32 to i32
+  %th{j} = scalar.fptoui %thf{j} : f32 to i32
+  %tp{j} = scalar.muli %tw{j}, %th{j} : i32
+  %tl{j} = scalar.cmpi ult, %tp{j}, %area : i32
+  %e{j} = scf.select %tl{j}, %tp{j}, %area : i32
+  %ca{j} = scalar.constant {cw * ch} : i32
+  %x{j} = scalar.subi %ca{j}, %e{j} : i32
+  %gt{j} = scalar.cmpi ugt, %e{j}, %b_e{i} : i32
+  %eq{j} = scalar.cmpi eq, %e{j}, %b_e{i} : i32
+  %lw{j} = scalar.cmpi slt, %x{j}, %b_x{i} : i32
+  %tie{j} = scalar.andi %eq{j}, %lw{j} : i1
+  %take{j} = scalar.ori %gt{j}, %tie{j} : i1
+  %cwi{j} = scalar.constant {cw} : i32
+  %chi{j} = scalar.constant {ch} : i32
+  %b_w{j} = scf.select %take{j}, %cwi{j}, %b_w{i} : i32
+  %b_h{j} = scf.select %take{j}, %chi{j}, %b_h{i} : i32
+  %b_e{j} = scf.select %take{j}, %e{j}, %b_e{i} : i32
+  %b_x{j} = scf.select %take{j}, %x{j}, %b_x{i} : i32''')
+    n = len(pinpoints)
+    L.append(f'''  %W = scalar.addi %b_w{n}, %b_e0 : i32
+  %H = scalar.addi %b_h{n}, %b_e0 : i32
+  %ctile = scalar.constant {tile} : i32
+  %gx = scalar.divui %W, %ctile : i32
+  %gy = scalar.divui %H, %ctile : i32
+  // PAD_CEIL: the content keeps the aspect ratio inside the canvas (no resize when the sizes are equal)
+  %Wf = scalar.uitofp %W : i32 to f32
+  %Hf = scalar.uitofp %H : i32 to f32
+  %pw = scalar.divf %Wf, %wf : f32
+  %ph = scalar.divf %Hf, %hf : f32
+  %pl = scalar.cmpf olt, %pw, %ph : f32
+  %ps = scf.select %pl, %pw, %ph : f32
+  %pcwf = scalar.mulf %wf, %ps : f32
+  %pchf = scalar.mulf %hf, %ps : f32
+  %pcwc = scalar.ceilf %pcwf : f32
+  %pchc = scalar.ceilf %pchf : f32
+  %pcw0 = scalar.fptoui %pcwc : f32 to i32
+  %pch0 = scalar.fptoui %pchc : f32 to i32
+  %pcwl = scalar.cmpi ult, %pcw0, %W : i32
+  %pchl = scalar.cmpi ult, %pch0, %H : i32
+  %pcw = scf.select %pcwl, %pcw0, %W : i32
+  %pch = scf.select %pchl, %pch0, %H : i32
+  %same_w = scalar.cmpi eq, %w, %W : i32
+  %same_h = scalar.cmpi eq, %h, %H : i32
+  %same = scalar.andi %same_w, %same_h : i1
+  %cw = scf.select %same, %w, %pcw : i32
+  %ch = scf.select %same, %h, %pch : i32
+  // unpad: the grid tokens covering the image, not the padding
+  %cos = scalar.constant {out_side} : i32
+  %cur_w = scalar.muli %gx, %cos : i32
+  %cur_h = scalar.muli %gy, %cos : i32
+  %cur_wf = scalar.uitofp %cur_w : i32 to f32
+  %cur_hf = scalar.uitofp %cur_h : i32 to f32
+  %ar_o = scalar.divf %wf, %hf : f32
+  %ar_c = scalar.divf %cur_wf, %cur_hf : f32
+  %wider = scalar.cmpf ogt, %ar_o, %ar_c : f32
+  %wd = scalar.uitofp %w : i32 to f64
+  %hd = scalar.uitofp %h : i32 to f64
+  %cwd = scalar.uitofp %cur_w : i32 to f64
+  %chd = scalar.uitofp %cur_h : i32 to f64
+  %tiny = scalar.constant 1.0e-7 : f64
+  %two = scalar.constant 2 : i32
+  %nh0 = scalar.mulf %hd, %cwd : f64
+  %nh1 = scalar.divf %nh0, %wd : f64
+  %nh2 = scalar.addf %nh1, %tiny : f64
+  %nh3 = scalar.floorf %nh2 : f64
+  %nh = scalar.fptoui %nh3 : f64 to i32
+  %oy0 = scalar.subi %cur_h, %nh : i32
+  %oy = scalar.divsi %oy0, %two : i32
+  %oy2 = scalar.muli %oy, %two : i32
+  %uh_a = scalar.subi %cur_h, %oy2 : i32
+  %nw0 = scalar.mulf %wd, %chd : f64
+  %nw1 = scalar.divf %nw0, %hd : f64
+  %nw2 = scalar.addf %nw1, %tiny : f64
+  %nw3 = scalar.floorf %nw2 : f64
+  %nw = scalar.fptoui %nw3 : f64 to i32
+  %ox0 = scalar.subi %cur_w, %nw : i32
+  %ox = scalar.divsi %ox0, %two : i32
+  %ox2 = scalar.muli %ox, %two : i32
+  %uw_b = scalar.subi %cur_w, %ox2 : i32
+  %uw = scf.select %wider, %cur_w, %uw_b : i32
+  %uh = scf.select %wider, %uh_a, %cur_h : i32
+  %one = scalar.constant 1 : i32
+  %up1 = scalar.addi %uw, %one : i32
+  %grid_rows = scalar.muli %uh, %up1 : i32
+  %ov_rows = scalar.constant {out_side * out_side} : i32
+  %rows = scalar.addi %grid_rows, %ov_rows : i32
+  func.return %W, %H, %rows, %cw, %ch, %uw, %uh : i32, i32, i32, i32, i32, i32, i32
+}}
+''')
+    return "\n".join(L)
+
 def geometry(fam, P, m, tmin, tmax, half_even):
     """@vision_geometry(w, h) -> (tw, th, rows): llama.cpp mtmd target size for this projector family."""
     f = P * m
@@ -155,7 +271,7 @@ func.def @vision_glimmer_pick(%hf: f64, %hc: f64, %wf: f64, %wc: f64, %ar: f64, 
 }}
 '''
 
-def chat_lib(img_beg, img_end, geometry_src):
+def _chat_lib(img_beg, img_end, geometry_src):
     S = "\x1aLOOM_IMAGE\x1a"
     return f'''
 // ---- image input (generated by gen_chat_vision.py) ----
@@ -420,3 +536,24 @@ func.def @vision_prepare_input(%text: buffer, %markers: buffer, %marker_count: i
   func.return %tokens, %total, %spans : buffer, i64, buffer
 }}
 '''
+
+
+def chat_lib(img_beg, img_end, geometry_src, extra_meta=()):
+    """extra_meta: names of the metadata words @vision_geometry returns after (width, height, rows) (granite4_vision:
+    ANYRES_META); the request metadata is then [width, height, *extra] instead of [width, height]."""
+    src = _chat_lib(img_beg, img_end, geometry_src)
+    if not extra_meta:
+        return src
+    n = 2 + len(extra_meta); names = [f"%gm_{k}" for k in extra_meta]
+    for a, b in (("  %c8 = index.constant 8 : offset", f"  %c8 = index.constant {4 * n} : offset"),
+                 ("      %tw, %th, %rows = func.call @vision_geometry(%width, %height) : (i32, i32) -> (i32, i32, i32)",
+                  f"      %tw, %th, %rows, {', '.join(names)} = func.call @vision_geometry(%width, %height) : (i32, i32) -> ({', '.join(['i32'] * (n + 1))})"),
+                 ("      %eight32 = scalar.constant 8 : i32", f"      %eight32 = scalar.constant {4 * n} : i32"),
+                 ('''      %meta = buffer.view %plan[%mo1] : buffer -> view<2xi32>
+      view.store %tw, %meta[0] : i32, view<2xi32>
+      view.store %th, %meta[1] : i32, view<2xi32>''', f'''      %meta = buffer.view %plan[%mo1] : buffer -> view<{n}xi32>
+      view.store %tw, %meta[0] : i32, view<{n}xi32>
+      view.store %th, %meta[1] : i32, view<{n}xi32>''' + "".join(f"\n      view.store {v}, %meta[{i + 2}] : i32, view<{n}xi32>" for i, v in enumerate(names)))):
+        assert src.count(a) == 1, a
+        src = src.replace(a, b)
+    return src

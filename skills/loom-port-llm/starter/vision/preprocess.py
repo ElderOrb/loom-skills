@@ -71,3 +71,48 @@ def preprocess(img_u8, family, patch):
     """uint8 [H, W, 3] -> float32 [h, w, 3] in [0, 1] at the processed size (normalization is the encoder's)."""
     F = FAMILY[family]; w, h = target_size(img_u8.shape[1], img_u8.shape[0], patch, F["merge"], *F["tokens"], F["half_even"])
     return resize(img_u8, w, h, F["filt"]).astype(np.float32) / 255.0
+
+# ---- llava-next "anyres" (granite4_vision): an overview tile plus a grid of tiles (llama.cpp mtmd_image_preprocessor_granite) ----
+def anyres_grid(w, h, pinpoints):
+    """select_best_resolution (llava_uhd, F32 scale): the candidate (W, H) keeping the most source pixels, then the least padding."""
+    f = np.float32; best, best_eff, best_waste = None, 0, 2 ** 31 - 1   # llama.cpp: 0 and INT_MAX
+    for cw, ch in pinpoints:
+        s = min(f(cw) / f(w), f(ch) / f(h))
+        eff = min(int(f(w) * s) * int(f(h) * s), w * h); waste = cw * ch - eff
+        if eff > best_eff or (eff == best_eff and waste < best_waste):
+            best, best_eff, best_waste = (cw, ch), eff, waste
+    return best
+
+def pad_ceil_size(w, h, tw, th):
+    """img_tool::resize PAD_CEIL: the content size inside a (tw, th) canvas (centred, black around it)."""
+    if (w, h) == (tw, th):
+        return w, h
+    f = np.float32; s = min(f(tw) / f(w), f(th) / f(h))
+    return min(int(math.ceil(f(w) * s)), tw), min(int(math.ceil(f(h) * s)), th)
+
+def anyres_unpad(cur_w, cur_h, w, h):
+    """mtmd_anyres_unpad: (off_x, off_y, out_w, out_h) of the grid tokens that cover the image, not the padding."""
+    f = np.float32
+    if f(w) / f(h) > f(cur_w) / f(cur_h):
+        nh = int(math.floor(h * cur_w / w + 1e-7)); oy = (cur_h - nh) // 2
+        return 0, oy, cur_w, cur_h - 2 * oy
+    nw = int(math.floor(w * cur_h / h + 1e-7)); ox = (cur_w - nw) // 2
+    return ox, 0, cur_w - 2 * ox, cur_h
+
+def anyres_geometry(w, h, pinpoints, tile, out_side):
+    """-> dict(grid (gx, gy), canvas (W, H), content (cw, ch), unpad (uw, uh, ox, oy), rows): the overview's out_side^2
+    tokens, then uh rows of uw grid tokens, each followed by a newline row."""
+    W, H = anyres_grid(w, h, pinpoints); gx, gy = W // tile, H // tile
+    cw, ch = pad_ceil_size(w, h, W, H)
+    ox, oy, uw, uh = anyres_unpad(gx * out_side, gy * out_side, w, h)
+    return dict(grid=(gx, gy), canvas=(W, H), content=(cw, ch), unpad=(uw, uh, ox, oy), rows=out_side * out_side + uh * (uw + 1))
+
+def anyres_preprocess(img_u8, pinpoints, tile, filt="bicubic"):
+    """uint8 [H, W, 3] -> uint8 [(1 + gx*gy) * tile, tile, 3]: the overview (stretched to tile x tile), then the tiles of the
+    padded grid image in raster order (llama.cpp stacks them on the Y axis and encodes them in one graph)."""
+    h, w = img_u8.shape[:2]; W, H = anyres_grid(w, h, pinpoints); gx, gy = W // tile, H // tile
+    cw, ch = pad_ceil_size(w, h, W, H)
+    canvas = np.zeros((H, W, 3), np.uint8)
+    canvas[(H - ch) // 2:(H - ch) // 2 + ch, (W - cw) // 2:(W - cw) // 2 + cw] = resize(img_u8, cw, ch, filt)
+    tiles = [resize(img_u8, tile, tile, filt)] + [canvas[ty * tile:(ty + 1) * tile, tx * tile:(tx + 1) * tile] for ty in range(gy) for tx in range(gx)]
+    return np.concatenate(tiles, 0)
