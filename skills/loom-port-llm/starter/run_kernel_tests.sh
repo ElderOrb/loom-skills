@@ -13,33 +13,59 @@ echo "device arch: ${arch:-unknown}"
 # A split library (split_library.py: program/llm_kernels_N.loom): ktest_select.py wrote one case file per library file,
 # cases_used.<file>.loom-test; each runs against its own file (kernel files are separate modules: one combined file
 # would put their encoding kernels past hrx-loom's 16-bit value ids again).
-rm -f combined.loom combined.*.loom out.json out.*.json err.txt err.*.txt
+rm -rf combined.loom combined.*.loom out.json out.*.json err.txt err.*.txt each
+# A device fault in one case (a GPU page fault or hang) ends loom-test before it writes its report, which loses every
+# other case of the file. Then each case of that file runs alone (each/): the faulting case fails by name and the others
+# keep their results. KTEST_LOOM_ARGS: extra loom-test flags (e.g. --sanitizer=access --sanitizer-reporting=report-only).
+run_file() {   # run_file MODULE OUT ERR
+  "$bin/loom-test" "$1" --device=${DEVICE:-amdgpu} $KTEST_LOOM_ARGS > "$2" 2> "$3"
+  grep -v '^{"format' "$3" | head -20
+  "$bin/python" -c 'import json, sys; json.load(open(sys.argv[1]))["samples"]' "$2" 2>/dev/null && return
+  mkdir -p each
+  for c in $(grep -oE '^check\.case public @[A-Za-z0-9_.]+' "$1" | sed 's/.*@//'); do
+    "$bin/loom-test" "$1" --device=${DEVICE:-amdgpu} --case=@$c $KTEST_LOOM_ARGS > "each/${2%.json}.$c.json" 2> "each/${2%.json}.$c.err"
+  done
+}
 if ls cases_used.*.loom-test >/dev/null 2>&1; then
   for c in cases_used.*.loom-test; do g=${c#cases_used.}; g=${g%.loom-test}
     cat "$pkg/program/$g.loom" "$c" > "combined.$g.loom"
-    "$bin/loom-test" "combined.$g.loom" --device=${DEVICE:-amdgpu} > "out.$g.json" 2> "err.$g.txt"
-    grep -v '^{"format' "err.$g.txt" | head -20
+    run_file "combined.$g.loom" "out.$g.json" "err.$g.txt"
   done
 else
   cat "$pkg/program/llm.loom" cases_used.loom-test > combined.loom
-  "$bin/loom-test" combined.loom --device=${DEVICE:-amdgpu} > out.json 2> err.txt
-  grep -v '^{"format' err.txt | head -20
+  run_file combined.loom out.json err.txt
 fi
 "$bin/python" - <<'PY'
-import glob, json, sys
+import glob, json, os, sys
+def report(o):
+    try:
+        return json.load(open(o))["samples"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+def diagnostics(e, o):
+    err = [l for l in open(e, errors="replace") if not l.startswith('{"format')] if os.path.exists(e) else []
+    return "".join(err[-30:]) or open(o, errors="replace").read()[-3000:]
 samples = []
 for o in sorted(glob.glob("out.json") + glob.glob("out.*.json")):
-    try:
-        samples += json.load(open(o))["samples"]
-    except ValueError:  # loom-test did not get to run the cases: a compile/link error (PARSE, TYPE, SYMBOL...)
-        e = o.replace("out", "err", 1).replace(".json", ".txt")
-        err = [l for l in open(e, errors="replace") if not l.startswith('{"format')]
-        out = open(o, errors="replace").read()
+    got = report(o)
+    if got is not None:
+        samples += got
+        continue
+    e = o.replace("out", "err", 1).replace(".json", ".txt")
+    runs = [(f, report(f)) for f in sorted(glob.glob(f"each/{o[:-len('.json')]}.*.json"))]
+    if not any(r is not None for _, r in runs):   # no case ran alone either: a compile/link error (PARSE, TYPE, SYMBOL...)
         print(f"FAIL compile: loom-test produced no results ({o}). Diagnostics ({e} / {o}):")
-        print("".join(err[-30:]) or out[-3000:])
+        print(diagnostics(e, o))
         print("(a case launching a kernel the generator no longer emits shows up as a SYMBOL error: regenerate the tests "
               "with make_kernel_tests.py after changing the generator)")
         sys.exit(1)
+    print(f"loom-test stopped without a report on {o} (device fault?): its {len(runs)} cases ran one at a time")
+    for f, r in runs:
+        if r is None:   # this case stopped loom-test on its own
+            why = " ".join(l.strip() for l in diagnostics(f[:-len(".json")] + ".err", f).splitlines() if l.strip())
+            r = [{"case": f[len(f"each/{o[:-len('.json')]}."):-len(".json")], "passed": False, "expectations": {},
+                  "issues": [{"message": "loom-test stopped without a report: " + why}]}]
+        samples += r
 d = {"samples": samples}
 bad = 0
 for s in d["samples"]:
