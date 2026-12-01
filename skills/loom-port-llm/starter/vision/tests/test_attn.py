@@ -38,6 +38,15 @@ for D, NH, S, offs, scale, win, gh, gw in [(64, 12, 768, (0, 0, 0), 1.0, 0, 7, 9
     c = V.Case(f"t_{nm}", d); tn = c.lit(n); g = c.lit(gw); qa = c.arr(q)
     ka, va = (c.arr(k), c.arr(v)) if sep else (qa, qa); o = c.out((n, E))
     c.launch(nm, [tn], [tn, g, qa, ka, va, o]); c.expect(o, ref, 1e-4, 1e-3); cases.append(c)
+# attention_seg_wmma in full mode (qseg = kseg = 0): every token sees every key; f16 operands (looser tolerance)
+for D, NH, S, offs, scale, n in [(64, 12, 768, (0, 0, 0), 1.0, 63), (72, 4, 864, (0, 288, 576), 72 ** -0.5, 200), (64, 2, 384, (0, 128, 256), 0.125, 2100)]:
+    sep = offs == (0, 0, 0); nm, s = G.attention_seg_wmma(D, NH, S, scale, 0, 0, OQ=offs[0], OK=offs[1], OV=offs[2]); src.append(s); E = D * NH
+    if sep: q, k, v = (rng.standard_normal((n, S)).astype(np.float32) for _ in range(3))
+    else: q = k = v = rng.standard_normal((n, S)).astype(np.float32)
+    ref = np.concatenate([attn_ref(q[:, offs[0] + h * D: offs[0] + (h + 1) * D], k[:, offs[1] + h * D: offs[1] + (h + 1) * D], v[:, offs[2] + h * D: offs[2] + (h + 1) * D], scale) for h in range(NH)], 1)
+    c = V.Case(f"t_{nm}_{n}", d); tn = c.lit(n); g = c.lit(8); qa = c.arr(q)
+    ka, va = (c.arr(k), c.arr(v)) if sep else (qa, qa); o = c.out((n, E))
+    c.launch(nm, [tn], [tn, g, qa, ka, va, o]); c.expect(o, ref, 2e-2, 2e-2); cases.append(c)
 E = 128; nm, s = G.avgpool(E, 3, math.sqrt(E)); src.append(s); gh, gw = 6, 9; x = rng.standard_normal((gh * gw, E)).astype(np.float32)
 ref = x.reshape(2, 3, 3, 3, E).mean((1, 3)).reshape(-1, E) * math.sqrt(E)
 c = V.Case(f"t_{nm}", d); on = c.lit(6); g = c.lit(gw); tn = c.lit(gh * gw); y = c.out((6, E)); c.launch(nm, [on], [on, g, tn, c.arr(x), y]); c.expect(y, ref, 1e-4, 1e-4); cases.append(c)

@@ -149,8 +149,18 @@ class Resolution(unittest.TestCase):
                 self.assertEqual(r["env"], {"ATTN_GQA_D256": "0"}, (dev, kind))
                 self.assertEqual(r["choices"]["decode.attn.kv_once.d256"]["from"], "arch/llm/moe/qwen35moe")
         for other, draft in ((moe35(drafter=None), None), (moe35(arch="qwen35", moe=None), "dflash"), (cfg(), "dflash"),
-                             (cfg(arch="qwen3moe", moe={"experts": 8}), "dflash"), (cfg(vision={"mmproj": "x"}), None)):
+                             (cfg(arch="qwen3moe", moe={"experts": 8}), "dflash")):
             self.assertEqual(resolve.resolve(other, ("rdna3", "rdna4"), KB, draft=draft)["env"], {}, other["arch"])
+        # facet/vision (loom-skills#1711): im2col patch embedding and the shared row scale for every package with image input;
+        # the WMMA edge GEMM and attention only for the families whose llama.cpp vision gate passed with them
+        both = {"VISION_PATCH_GEMM": "1", "VISION_SCALE_REUSE": "1"}
+        vis = lambda arch: {k: v for k, v in resolve.resolve(cfg(arch=arch, vision={"mmproj": "x"}), ("rdna3", "rdna4"), KB)["env"].items()
+                            if k.startswith("VISION_")}   # (an arch node may export its own text-side switches)
+        self.assertEqual(resolve.resolve(cfg(vision={"mmproj": "x"}), ("rdna3", "rdna4"), KB)["env"], both)
+        for arch in ("qwen2vl", "muse-glimmer", "qwen3vl", "qwen35moe"):
+            self.assertEqual(vis(arch), both, arch)
+        for arch in ("granite", "qwen35", "gemma4"):
+            self.assertEqual(vis(arch), dict(both, VISION_GEMM_EDGE="1", VISION_ATTN_WMMA="1"), arch)
 
     def test_no_scope_sets_anything_by_default_means_no_exports(self):
         """Every program is as before: nothing is exported for any model shape, with the real knowledge base as of this change."""

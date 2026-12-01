@@ -18,8 +18,27 @@ What happens (all generated, nothing per model):
   `vision` parameter scope (the mmproj) and `components.image` in `model.json`. Text-only builds are
   byte-identical to builds without this code.
 - Odd encoder geometry is generated, not hand-fixed: attention reads head rows in 32-wide chunks, or 8-wide when
-  the head size is not a multiple of 32 (the Qwen3.8-27B projector: 16 heads x 72), and a linear the WMMA GEMM
-  cannot tile (K or N not a multiple of 64: that projector's 1152 x 4304 FFN) takes `gen_vision.gemm_any`.
+  the head size is not a multiple of 32 (the Qwen3.8-27B projector: 16 heads x 72). A linear the 64-aligned WMMA
+  GEMM cannot tile takes `gen_vision.gemm_edge` when K is a multiple of 16 (the same 64x64 WMMA tile with a zero-staged
+  K tail, clamped weight rows past N and a masked last column tile: the 1152 x 4304 SigLIP FFN of Qwen3.5/3.6/3.8,
+  Ornith, Sage and Granite Vision, Qwen2.5-VL's FFN up), else the scalar `gemm_any` (Qwen2.5-VL's K = 3420 down).
+- Encoder speed levers (each has a switch, `=0` restores the old kernel; DevLab Strix Halo, granite4_vision 640x480 =
+  5 tiles x 576 patches): `gemm_edge` (VISION_GEMM_EDGE) FFN 6.6 + 16-22 ms -> 1.4 + 1.8 ms per layer; the patch
+  embedding as im2col + WMMA GEMM when 3 P^2 % 64 == 0 and the weight is single (VISION_PATCH_GEMM) 64 -> 0.22 ms;
+  one row scale per input shared by its q / k / v projections (VISION_SCALE_REUSE); granite4_vision's 576-patch tile
+  attention on WMMA (`attention_seg_wmma`, VISION_ATTN_WMMA) 3.1 -> 1.2 ms per layer. Whole Granite encoder
+  1.06-1.5 s -> 0.20 s (kbench 46565556630); image TTFT, same runner, shapes / chart / photo: 1248 / 1907 / 1932 ms
+  -> 488 / 653 / 648 ms before the WMMA attention, llama.cpp ROCm b1393 654 / 955 / 963 ms (run 46564220298).
+  The same kernel in full mode (`qseg = 0`: one runtime-sized segment, masked key tail, fused-qkv offsets) takes the
+  non-windowed layers of the other families: a 3072-token Qwen3.5 layer 285 -> 5.5 ms (kbench 46568664757). These are
+  choices: `vision.patch_gemm` and `vision.scale_reuse` on for facet/vision; `vision.gemm.edge` and `vision.attn.wmma` only
+  for the families whose llama.cpp vision gate passed with them (granite, qwen35, gemma4; facet/vision scope.json). A new
+  family turns them on after its vision gate passes with them: f16 operands can tip a near-tie into a real divergence.
+  Old vs new on the families' cards, one server (run 46568665675), image TTFT shapes / chart / photo: Qwen3.5-9B
+  918 / 1481 / 8970 -> 405 / 500 / 1122 ms, Qwen2.5-VL-7B 1151 / 2080 / 8062 -> 724 / 1348 / 3195, gemma-4-E4B
+  466 / 779 / 6641 -> 134 / 156 / 330 (with all four); encoder tests PASS. Not on for qwen2vl: Qwen2.5-VL-7B's vision
+  gate fails its text image (a whitespace-run token outside llama.cpp's top 5) with either WMMA lever alone (runs 46578034704,
+  46579019407). Not on for muse-glimmer: with f16 attention its encoder missed vtest's 0.25 / 2 % level (activations to |78|).
 - Speculative decoding stays on for image models: `spec_check.py` adds image questions when `/v1/models` lists
   image input (M-RoPE positions flow through the verify and draft stages), so port.sh and the `spec` gate check it.
 - Stage 5 runs `vision/tests/run_tests.sh`: every encoder kernel vs NumPy, then the whole encoder on the

@@ -1,6 +1,6 @@
 """Vision encoder plan for a GGUF mmproj: config from metadata + an ordered list of kernel launches.
 Backends render the plan into a loom-test check.case (whole-encoder test) or a command program (serving)."""
-import math
+import math, os
 try:   # the GGUF projector reader; a safetensors checkpoint (config_st) needs neither gguf nor numpy
     import gguf
 except ImportError:
@@ -113,12 +113,23 @@ def build(c):
     W = lambda n: ("W", n)          # weight reference
     B = lambda n: ("B", n)          # activation buffer
     S = lambda n: ("S", n)          # runtime scalar
-    rs = p.k(G.row_scale())
+    rs = p.k(G.row_scale()); scaled = {}
+    def attn_full(D_, NH_, S_, oq, ok, ov, sc):   # full-image attention: the WMMA kernel (choice vision.attn.wmma)
+        if os.environ.get("VISION_ATTN_WMMA", "0") == "1":
+            return G.attention_seg_wmma(D_, NH_, S_, sc, 0, 0, OQ=oq, OK=ok, OV=ov)
+        return G.attention(D_, NH_, S_, oq, ok, ov, sc)
     def lin(xbuf, K, N, wname, ybuf, rows, act="none", bias=None, clamp_pref=None):
         src = xbuf
         if clamp_pref and (clamp_pref + ".input_min") in c["tensors"]:
             cl = p.k(G.clamp()); p.launch(cl, [S(f"{rows}*{K}")], [S(f"{rows}*{K}"), B(xbuf), W(clamp_pref + ".input_min"), W(clamp_pref + ".input_max"), B("xs")]); src = "xs"
-        p.launch(rs if K % 8 == 0 else p.k(G.row_scale(K)), [S(rows + "p")], [S(rows + "p"), S(str(K)), B(src), B("sc"), B("x16")])
+        # x16 / sc already hold this input when the last row scale was of (src, rows, K) and nothing since wrote src, x16 or sc
+        # (the q / k / v projections of one normed input; choice vision.scale_reuse, VISION_SCALE_REUSE=1)
+        key = (src, rows, K); last = scaled.get("key")
+        reuse = last == key and os.environ.get("VISION_SCALE_REUSE", "0") == "1" and all(
+            op[2][-1] not in (B(src), B("x16"), B("sc")) for op in p.ops[scaled["at"]:])
+        if not reuse:
+            p.launch(rs if K % 8 == 0 else p.k(G.row_scale(K)), [S(rows + "p")], [S(rows + "p"), S(str(K)), B(src), B("sc"), B("x16")])
+            scaled.update(key=key, at=len(p.ops))
         gm = p.k(G.gemm(fmt_of(c, wname), K, N))
         p.launch(gm, [S(rows + "p"), S(str(N))], [S(rows + "p"), S(str(K)), S(str(N)), B("x16"), B("sc"), W(wname), B(ybuf)])
         if bias is not None and bias in c["tensors"]:
@@ -142,8 +153,16 @@ def build(c):
     p.launch(pk, [S("n_pix")], [S("n_pix"), B("pix"), B("pixf")])
     hf3d = c.get("patch_layout") == "hf3d"   # the checkpoint's conv3d weight [E, 3, 2, P, P]: both temporal taps in one tensor
     dual = hf3d or "v.patch_embd.weight.1" in c["tensors"]; bias = "v.patch_embd.bias" in c["tensors"]
-    pe = p.k(G.patch_embed(P, E, fmt_of(c, "v.patch_embd.weight"), order, dual, bias, layout="hf3d" if hf3d else "gguf"))
-    p.launch(pe, [S("T")], [S("T"), S("gw"), S("img_w"), B("pixf"), W("v.patch_embd.weight")] + ([W("v.patch_embd.weight.1")] if dual and not hf3d else []) + ([W("v.patch_embd.bias")] if bias else []) + [B("h")])
+    pfmt = fmt_of(c, "v.patch_embd.weight"); KP = 3 * P * P
+    if not dual and KP % 64 == 0 and E % 64 == 0 and pfmt in ("f16", "bf16", "f32") and os.environ.get("VISION_PATCH_GEMM", "0") == "1":
+        # im2col into the f16 GEMM operand + the WMMA GEMM (the weight [E, 3, P, P] is the GEMM's [N, K] as stored)
+        ik = p.k(G.patch_im2col(P, order)); p.launch(ik, [S("Tp")], [S("Tp"), S("T"), S("gw"), S("img_w"), B("pixf"), B("x16"), B("sc")])
+        gm = p.k(G.gemm(pfmt, KP, E)); p.launch(gm, [S("Tp"), S(str(E))], [S("Tp"), S(str(KP)), S(str(E)), B("x16"), B("sc"), W("v.patch_embd.weight"), B("h")])
+        if bias:
+            ba = p.k(G.bias_act(E, "none")); p.launch(ba, [S("T")], [S("T"), B("h"), W("v.patch_embd.bias"), B("h")])
+    else:
+        pe = p.k(G.patch_embed(P, E, pfmt, order, dual, bias, layout="hf3d" if hf3d else "gguf"))
+        p.launch(pe, [S("T")], [S("T"), S("gw"), S("img_w"), B("pixf"), W("v.patch_embd.weight")] + ([W("v.patch_embd.weight.1")] if dual and not hf3d else []) + ([W("v.patch_embd.bias")] if bias else []) + [B("h")])
     if fam == GRANITE:
         _granite(p, c, lin, norm, add)
         return p
@@ -165,7 +184,7 @@ def build(c):
             norm("v", "v", "T*NH", D, "rms")
             for buf in ("q", "k"):
                 rk = p.k(G.rope("gemma_halves", D, NH, E, 0, order)); p.launch(rk, [S("T")], [S("T"), S("gw"), B(buf)])
-            ak = p.k(G.attention(D, NH, E, 0, 0, 0, scale)); p.launch(ak, [S("T")], [S("T"), S("gw"), B("q"), B("k"), B("v"), B("o")])
+            ak = p.k(attn_full(D, NH, E, 0, 0, 0, scale)); p.launch(ak, [S("T")], [S("T"), S("gw"), B("q"), B("k"), B("v"), B("o")])
             lin("o", E, E, b + "attn_out.weight", "a", "T", clamp_pref=b + "attn_out")
             norm("a", "a", "T", E, "rmsw", b + "attn_post_norm.weight"); add("h", "a", "T", E)
             norm("h", "x", "T", E, "rmsw", b + "ln2.weight")
@@ -180,14 +199,14 @@ def build(c):
                 lin("x", E, 3 * E, b + "attn_qkv.weight", "q", "T", bias=b + "attn_qkv.bias")
                 for off in (0, E):
                     rk = p.k(G.rope("qwen_vision", D, NH, 3 * E, off, order)); p.launch(rk, [S("T")], [S("T"), S("gw"), B("q")])
-                ak = p.k(G.attention(D, NH, 3 * E, 0, E, 2 * E, scale)); p.launch(ak, [S("T")], [S("T"), S("gw"), B("q"), B("q"), B("q"), B("o")])
+                ak = p.k(attn_full(D, NH, 3 * E, 0, E, 2 * E, scale)); p.launch(ak, [S("T")], [S("T"), S("gw"), B("q"), B("q"), B("q"), B("o")])
             else:
                 for nm, buf in (("attn_q", "q"), ("attn_k", "k"), ("attn_v", "v")):
                     lin("x", E, E, b + nm + ".weight", buf, "T", bias=b + nm + ".bias")
                 for buf in ("q", "k"):
                     rk = p.k(G.rope("qwen_vision" if fam in QWEN_VL else "normal_halves", D, NH, E, 0, order)); p.launch(rk, [S("T")], [S("T"), S("gw"), B(buf)])
                 glob = "window" not in c or (i + 1) % c["wa_pattern"] == 0 or (fam == "muse-glimmer" and i == c["layers"] - 1)
-                ak = p.k(G.attention(D, NH, E, 0, 0, 0, scale, window=0 if glob else c["window"], order=order))
+                ak = p.k(attn_full(D, NH, E, 0, 0, 0, scale) if glob else G.attention(D, NH, E, 0, 0, 0, scale, window=c["window"], order=order))
                 p.launch(ak, [S("T")], [S("T"), S("gw"), B("q"), B("k"), B("v"), B("o")])
             lin("o", E, E, b + "attn_out.weight", "a", "T", bias=b + "attn_out.bias"); add("h", "a", "T", E)
             norm("h", "x", "T", E, *nmode(b + "ln2"))
@@ -271,7 +290,9 @@ def _granite(p, c, lin, norm, add):
         norm("h", "x", "T", E, "ln", b + "ln1.weight", b + "ln1.bias")
         for nm, buf in (("attn_q", "q"), ("attn_k", "k"), ("attn_v", "v")):
             lin("x", E, E, b + nm + ".weight", buf, "T", bias=b + nm + ".bias")
-        ak = p.k(G.attention_seg_lds(D, NH, E, D ** -0.5, n, n) if n % 64 == 0 else G.attention(D, NH, E, 0, 0, 0, D ** -0.5, qseg=n, kseg=n))
+        wm = n % 64 == 0 and os.environ.get("VISION_ATTN_WMMA", "0") == "1"   # the WMMA segment attention (choice vision.attn.wmma, VISION_ATTN_WMMA=1)
+        ak = p.k(G.attention_seg_wmma(D, NH, E, D ** -0.5, n, n) if wm else G.attention_seg_lds(D, NH, E, D ** -0.5, n, n) if n % 64 == 0
+                 else G.attention(D, NH, E, 0, 0, 0, D ** -0.5, qseg=n, kseg=n))
         p.launch(ak, [S("T")], [S("T"), S("gw"), B("q"), B("k"), B("v"), B("o")])
         lin("o", E, E, b + "attn_out.weight", "a", "T", bias=b + "attn_out.bias"); add("h", "a", "T", E)
         norm("h", "x", "T", E, "ln", b + "ln2.weight", b + "ln2.bias")
