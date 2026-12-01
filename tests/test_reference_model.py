@@ -36,11 +36,9 @@ def package(tmp, repo, rev, gguf, call_format="inkling2"):
 class ReferenceModelTest(unittest.TestCase):
     def test_table_entry_is_pinned_and_same_revision(self):
         for e in rm.read_json(rm.TABLE)["models"]:
-            self.assertIsNotNone(rm.release_number(e["llamacpp_min"]))
-            if "reference" not in e:   # a llama.cpp floor only: the package's own GGUF
-                continue
             self.assertRegex(e["reference"]["sha256"], r"^[0-9a-f]{64}$")
             self.assertEqual(e["checkpoint"], f"{e['reference']['repo']}@{e['reference']['revision']}")   # same checkpoint, never another
+            self.assertIsNotNone(rm.release_number(e["llamacpp_min"]))
 
     def test_llamacpp_floor_raises_an_older_release_only(self):
         model = {"origins": {"checkpoint": {"kind": "hf", "repository": INKLING[0], "revision": INKLING[1]}}}

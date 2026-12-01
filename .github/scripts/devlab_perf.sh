@@ -151,6 +151,7 @@ repo_ref=$(q "print(j.get('card') or e['card'])"); repo=${repo_ref%@*}; mem=$(q 
 kit=$(q "print((j['kit'] if 'kit' in j else e.get('kit')) or '-')"); tag=$(q "print(j.get('llamacpp') or e.get('llamacpp') or '-')"); variants=$(q "print(' '.join(v['name'] for v in j['variants']))")
 steps=$(q "print(' '.join(j['steps']))")
 uplift=$(q "print(int(j.get('uplift') is True))")
+carried=$(q "print(int(j.get('carried') is True))")   # an uplift of a package from a kit not in this repo (fleet/carried.json)
 vtag=$(q "print(j.get('llamacpp_vulkan') or e.get('llamacpp_vulkan') or '-')")
 vkv=$(q "print(j.get('vulkan_kv') or e.get('vulkan_kv') or 'auto')")
 lkv=$(q "print(j.get('llama_kv_rocm') or '')")   # ROCm llama.cpp KV pool tokens when 65536 does not fit the GPU (r9700_jobs.py sets it)
@@ -268,41 +269,20 @@ fetch_card() {   # fetch_card REF -> sets CARD_DIR, CARD_BASE, CARD_REV: the car
   if [ "$rv" = main ] || [ "$(cat "$CARD_DIR/.fetched" 2>/dev/null)" != "$rv" ]; then
     step "fetch $r"; rm -rf "$CARD_DIR"
     # a card with several presets (the R9700's `<first>-r9700`) needs one named: install the first (the default), then add the others' blocks
-    # to the installed model.json: same variant and programs (other execution settings), or another program set of the same variant
-    # (TML varloop's p1..p5), whose files are fetched from the same commit: every preset can then be served, and the package is whole
+    # to the installed model.json (same variant and programs, so they only name other execution settings): both can then be served
     curl -fsSL --retry 3 "$bs/model.json" -o "$out/model_card.json" || { echo "FAIL: no model.json in $r"; exit 1; }
     pf=$(python3 -c "import json,sys; p=list(json.load(open(sys.argv[1]))['presets']); print('--preset=' + p[0] if len(p) > 1 else '')" "$out/model_card.json")
     # LOCAL_HF_CACHE=1 (a dev machine, not a runner): the weights come from (and stay shared with) the user's own HF cache,
     # never a second download or copy of a multi-GB GGUF
     if [ "${LOCAL_HF_CACHE:-0}" = 1 ]; then hfh=${HF_HOME:-$HOME/.cache/huggingface}; mat=share; else hfh=$WORK/hf-home; mat=copy; fi
     HF_HOME="$hfh" HF_HUB_CACHE="$hfh/hub" "$root/.venv/bin/loom-fetch" "$bs/model.json" $pf --no-input --materialize=$mat --cache "$WORK/fetch-cache" --output="$CARD_DIR" > "$out/fetch.log" 2>&1 || { tail "$out/fetch.log"; echo "FAIL: loom-fetch $r"; exit 1; }
-    [ -z "$pf" ] || python3 - "$out/model_card.json" "$CARD_DIR/model.json" "$bs" "$CARD_DIR" <<'EOF' || { echo "FAIL: the card's other presets could not be installed"; exit 1; }
-import json, os, sys, urllib.request
+    [ -z "$pf" ] || python3 - "$out/model_card.json" "$CARD_DIR/model.json" <<'EOF' || exit 1
+import json, sys
 src, dst = json.load(open(sys.argv[1])), json.load(open(sys.argv[2]))
-base, root = sys.argv[3], sys.argv[4]
-token = os.environ.get("HF_TOKEN")
-
-def files(programs):   # a program set's files: inputs, their data and libraries (a path, or {"path": ...})
-    for e in programs.get("inputs", []) + programs.get("libraries", []):
-        yield e if isinstance(e, str) else e["path"]
-        for d in ([] if isinstance(e, str) else e.get("data", [])):
-            yield d if isinstance(d, str) else d["path"]
-
 for n, p in src["presets"].items():
-    if n in dst["presets"]:
-        continue
-    assert p["variant"] in dst["variants"], f"preset {n} needs another variant"
-    if p["programs"] not in dst["programs"]:
-        for f in files(src["programs"][p["programs"]]):
-            path = os.path.join(root, f)
-            if not os.path.exists(path):
-                os.makedirs(os.path.dirname(path), exist_ok=True)
-                request = urllib.request.Request(f"{base}/{f}", headers={"Authorization": f"Bearer {token}"} if token else {})
-                with urllib.request.urlopen(request, timeout=120) as r, open(path + ".part", "wb") as w:
-                    w.write(r.read())
-                os.replace(path + ".part", path)
-        dst["programs"][p["programs"]] = src["programs"][p["programs"]]
-    dst["presets"][n] = p
+    if n not in dst["presets"]:
+        assert p["variant"] in dst["variants"] and p["programs"] in dst["programs"], f"preset {n} needs another variant or program set"
+        dst["presets"][n] = p
 json.dump(dst, open(sys.argv[2], "w"), indent=1)
 print("presets:", list(dst["presets"]))
 EOF
@@ -474,7 +454,9 @@ json.dump(c, open(os.path.join(pkg, "llm_config.json"), "w"), indent=1)
 EOF
     # "carry": true (an SDK uplift of a package the kit cannot regenerate, fleet/uplift_qualify.py): the published programs on the
     # variant's SDK, with that SDK version's mechanical program migration (skills/loom-migrate/versions)
-    if [ "$(qv "$v" "print(v.get('carry') is True)")" = True ] && [ "$(qv "$v" "print(v.get('sdk', ''))")" = "0.3.0" ]; then
+    if [ "$(qv "$v" "print(v.get('carry') is True)")" = True ]; then
+      csdk=$(qv "$v" "print(v.get('sdk', ''))")
+      [ "$csdk" = "0.3.0" ] || { echo "FAIL: carried variant $v: no program migration to SDK '$csdk' (only 0.3.0: sdk030_proposal_counts.py)"; exit 1; }
       rm -rf "$pkg/program" && cp -rL "$vcard/program" "$pkg/program" || exit 1   # its own files: the card's stay as published (the baseline serves them)
       "$T" "$here/skills/loom-migrate/scripts/sdk030_proposal_counts.py" "$pkg" || { echo "FAIL: SDK 0.3.0 program migration of $v"; exit 1; }
     fi
@@ -980,7 +962,7 @@ print('gufo', k, [x.get(k) for x in r if x.get(k)], 'median', round(st.median(v)
       tail -3 "$out/determinism_${p1}_c$p2.log"; res[$s]=$(tail -1 "$out/determinism_${p1}_c$p2.log" | cut -c1-120);;
     ktest)
       grep -q '"catalog"' "$card/llm_config.json" && { res[$s]="SKIP (catalog package: no generated kernel tests)"; continue; }
-      [ "$(qv "$p1" "print(v.get('carry') is True)")" = True ] && { res[$s]="SKIP (a package from a kit not in this repo: no generated kernel tests)"; continue; }
+      [ "$carried" = 1 ] && { res[$s]="SKIP (a package from a kit not in this repo, fleet/carried.json: no generated kernel tests)"; continue; }
       serve_alone "$p1" >/dev/null 2>&1; for f in "$LOOM_SERVE_STATE"/*.pid; do [ -f "$f" ] && "$SV/stop.sh" "$(basename "$f" .pid)" >/dev/null 2>&1; done
       step "kernel tests $p1"; kt=$D/$p1/ktest; rm -rf "$kt"
       kenv=$(qv "$p1" "print(' '.join(f'{k}={x}' for k, x in (v.get('build') or {}).items()))")   # the variant's build env (e.g. GEMM_F16O) shapes the test cases too
@@ -1104,7 +1086,7 @@ PY
       else
         LLAMACPP_DIR=${LLAMACPP_DIR:-$("$B/fetch_llamacpp.sh" "$WORK/llamacpp" "$tag" | tail -1)}; export LLAMACPP_DIR LLAMA_CACHE_BUILD=$tag
       fi
-      export LOOM_KIT=${KIT[$p1]}
+      if [ "$carried" = 1 ]; then unset LOOM_KIT; else export LOOM_KIT=${KIT[$p1]}; fi   # carried: no kit; _lib.sh picks renderers/<call_format>
       # The reference outputs are invariant inputs: they are restored before gates.sh runs, so a run whose requests are all cached never loads the
       # reference engine (vLLM was 72 % of a typical job). The committed store .github/devlab/reference_cache/<org>__<repo>__<ENGINE>.tgz
       # (skills/loom-benchmark/scripts/reference_cache.py), automatically: ENGINE = vllm-<VERSION> for a safetensors package (its checkpoint's repo),

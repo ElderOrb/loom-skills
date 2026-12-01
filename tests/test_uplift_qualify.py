@@ -472,30 +472,44 @@ class GpuCoverageTests(unittest.TestCase):
 class CarriedCandidateTests(unittest.TestCase):
     """A package the kit of this commit cannot regenerate is uplifted with its own published programs."""
 
-    def document(self, generator):
+    def document(self, carried, generator=None):
         fixture = ROOT / "skills/loom-benchmark/scripts/card/test/r9700/pkg"
         model, lock = (uplift.load(fixture / name) for name in ("model.json", "model.json.lock"))
-        cfg = {**uplift.load(fixture / "llm_config.json"), "generator": generator}
+        cfg = {**uplift.load(fixture / "llm_config.json"), **({"generator": generator} if generator else {})}
         request = {"device": "strix-halo", "baseline_repo": "loom-fun/unsloth-Qwen3-0.6B-loom",
                    "baseline_revision": "c" * 40, "candidate_sdk_selector": "0.3.0"}
         info = {"devices": {"strix-halo": {"gates": {"compare": {"status": "pass"}},
                                            "performance": {"sessions": [{"metrics": {"decode": {"loom": 90}}}]}}}}
-        return request, uplift.job_document(request, model, cfg, info, lock)["jobs"][0]
+        with patch.object(uplift, "carried", return_value="hand-written kit" if carried else None):
+            return request, uplift.job_document(request, model, cfg, info, lock)["jobs"][0]
 
-    def test_modified_kit_carries_the_published_programs(self):
-        request, job = self.document({"skills_commit": "unknown", "kit": {"example": None, "modified": True}})
+    def test_listed_package_carries_the_published_programs(self):
+        request, job = self.document(True)
         self.assertEqual(request["candidate_source"], "carried")
+        self.assertTrue(job["carried"])
+        self.assertNotIn("kernel_tests", request["expected_gates"])
         staging = {v["name"]: v for v in job["variants"]}["staging"]
         self.assertTrue(staging["carry"])
         self.assertEqual(staging["card"], f"{request['baseline_repo']}@{request['baseline_revision']}")
         self.assertEqual(staging["sdk"], "0.3.0")
         self.assertNotIn("build", staging)
 
-    def test_reproducible_kit_is_rebuilt(self):
-        request, job = self.document({"skills_commit": "a" * 40, "kit": {"example": None, "modified": False}})
+    def test_a_modified_kit_stamp_alone_is_still_rebuilt(self):
+        # unsloth-Qwen3.5-35B-A3B-loom says "modified": true but is built from this repo (fleet/manifest.json, CI)
+        request, job = self.document(False, {"skills_commit": "9df25ce9" + "0" * 32, "kit": {"example": None, "modified": True}})
         self.assertNotIn("candidate_source", request)
+        self.assertNotIn("carried", job)
+        self.assertIn("kernel_tests", request["expected_gates"])
         self.assertIn("build", {v["name"]: v for v in job["variants"]}["staging"])
-        self.assertTrue(uplift.card_lib.kit_reproducible({}))   # no stamp: built before the field existed
+
+    def test_carried_list_names_only_packages_this_repo_cannot_build(self):
+        listed = set(uplift.load(ROOT / "fleet/carried.json")["models"])
+        self.assertEqual(listed, {"unsloth-Inkling-2-Mini-loom"})
+        built = set(uplift.load(ROOT / "fleet/manifest.json")["models"]) | {
+            e["repo"].split("/")[-1] for e in uplift.load(ROOT / ".github/nightly-models.json")["models"]}
+        self.assertFalse(listed & built)
+        self.assertIsNone(uplift.carried("unsloth-Qwen3.5-35B-A3B-loom"))
+        self.assertTrue(uplift.carried("unsloth-Inkling-2-Mini-loom"))
 
     def test_measurement_stop_names_the_failing_step(self):
         with tempfile.TemporaryDirectory() as folder:

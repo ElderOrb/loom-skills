@@ -3,8 +3,7 @@
 Most packages serve a GGUF llama.cpp loads as is, and the gates use it. A package whose GGUF is in a layout mainline
 llama.cpp cannot read (Inkling-2-Mini: Unsloth's compact inkling2 layout) has an entry keyed by its checkpoint: the
 publisher's mainline-layout file of the same tensors at the same revision, pinned by sha256, and the oldest llama.cpp
-release that serves it correctly. An entry without "reference" only sets that release: the package's own GGUF is already
-in the mainline layout, but older releases cannot load its architecture (inkling2_loop before b1384).
+release that serves it correctly.
 
 usage: reference_model.py PKG --cache DIR [--tag TAG]
   prints the local path of the reference GGUF (downloaded into DIR once, its sha256 checked every time), or nothing
@@ -123,9 +122,6 @@ def main(argv=None):
     if why:
         print(f"reference_model: {why}", file=sys.stderr)
         return 1
-    if "reference" not in entry:   # the package's own GGUF, on a new enough llama.cpp
-        print(f"reference_model: {entry['checkpoint']} {entry['gguf']}: the package's own GGUF on {a.tag}", file=sys.stderr)
-        return 0
     try:
         path = fetch(entry, a.cache)
     except Exception as x:  # noqa: BLE001 - one message for the job log

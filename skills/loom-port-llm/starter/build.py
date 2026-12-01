@@ -74,7 +74,7 @@ if not chat:
 missing = [k for k in ("generation_prompt_plain", "call_format", "tool_item_prefix", "history_think_scope") if k not in chat]
 if missing:
     sys.exit(f"chat block lacks {missing}: regenerate it with inspect_gguf.py / chat_probe.py")
-from package_sizing import KERNEL_CONTEXT, KERNEL_POOL  # noqa: E402  (KERNEL_POOL: the pool the workspace probe, program_scratch, folds with)
+KERNEL_CONTEXT, KERNEL_POOL = 262144, 1048576   # KERNEL_POOL: the pool the workspace probe (program_scratch) folds with
 POOL_MAX = 2147483584   # the kernels' `llm.pool` range (config.decl @llm.pool in gen_llm.py); the SDK sizes the pool itself from --memory_bytes
 # Speculative decoding is on by default when the checkpoint carries a drafter (the loom-kb `speculative` topic (`kb.py route --topic speculative`)).
 if os.environ.get("SPEC", "").lower() in ("0", "off", "no", "false", "none"):
@@ -145,7 +145,43 @@ recurrent_bytes = gdn_geometry(cfg)["slot_bytes"] if cfg.get("recurrent_layers")
 if cfg.get("shortconv_layers"):  # LFM2 short-conv history lives in the recurrent slots too (reference/lfm2moe-example)
     from gen_sconv import sconv_geometry  # noqa: E402
     recurrent_bytes += sconv_geometry(cfg)["slot_bytes"]
-from package_sizing import program_scratch  # noqa: E402  (fit.py sizes published packages with the same reader)
+def program_scratch(path, tokens, spans):
+    """Bytes of scratch (buffer.alloca<global>) of the largest command program in an llm.loom, for an invocation of
+    `tokens` tokens in `spans` spans. loom-serve charges the largest program's workspace against --memory_bytes at
+    every admission, next to the weights and the request's KV pages. Allocations whose size this can't fold count 0."""
+    config = {"tokens": tokens, "spans": spans, "epoch_tokens": tokens, "epoch_spans": spans, "width": 8,
+              "context": KERNEL_CONTEXT, "pool": KERNEL_POOL}
+    ops = {"add": lambda x, y: x + y, "sub": lambda x, y: x - y, "mul": lambda x, y: x * y, "scale": lambda x, y: x * y,
+           "div": lambda x, y: x // y, "rem": lambda x, y: x % y, "min": min, "max": max,
+           "uge": lambda x, y: x >= y, "ugt": lambda x, y: x > y, "ult": lambda x, y: x < y, "ule": lambda x, y: x <= y,
+           "eq": lambda x, y: x == y, "ne": lambda x, y: x != y}
+    expr = re.compile(r"\s+(%\w+) = (?:config\.get @llm\.(\w+)|(?:index|scalar)\.constant (-?\d+) "
+                      r"|index\.(?:cmp )?(\w+),? (%\w+), (%\w+) |scf\.select (%\w+), (%\w+), (%\w+) "
+                      r"|buffer\.alloca<global> align\(\d+\) (%\w+) )")
+    best, total, env = 0, None, {}
+    v = env.get
+    for line in open(path):
+        if line.startswith("command.def"):
+            total = 0
+            env.clear()
+        elif line.startswith("}"):
+            best, total = max(best, total or 0), None
+        elif total is not None and (m := expr.match(line)):
+            ssa, key, const, op, x, y, c, xt, xf, size = m.groups()
+            if key:
+                env[ssa] = config.get(key)
+            elif const:
+                env[ssa] = int(const)
+            elif op:
+                try:
+                    env[ssa] = int(ops[op](v(x), v(y)))
+                except (KeyError, TypeError, ZeroDivisionError):
+                    env[ssa] = None
+            elif c:
+                env[ssa] = (v(xt) if v(c) else v(xf)) if v(c) is not None else max(v(xt) or 0, v(xf) or 0)
+            else:
+                total += v(size) or 0
+    return max(best, total or 0)
 
 
 pkg = os.path.abspath(a.package)

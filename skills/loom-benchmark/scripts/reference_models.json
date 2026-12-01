@@ -28,12 +28,6 @@
    "llamacpp_min": "b1384",
    "verified": "2026-11-25: at this revision the root Inkling-2-Mini-UD-Q4_K_XL.gguf and Mainline_Support/Inkling-2-Mini-UD-Q4_K_XL.gguf_file are the same LFS object (sha256 e6427665...), identical to the ea0c79b2 reference verified above",
    "why": "the publisher made the mainline inkling2_loop layout the root file at this revision (loom-fun t68 package); llama.cpp still needs ROCm b1384 for the looped layers' per-expert NVFP4 scales"
-  },
-  {
-   "checkpoint": "loom-fun/TML-d24-varloop-research-GGUF@19e211fdf00e0fe3099ab42a5ea879883cd6dc64",
-   "gguf": "TML-d24-varloop-research-NVFP4-Lite-BF16graft.gguf",
-   "llamacpp_min": "b1384",
-   "why": "GGUF architecture inkling2_loop (TML-d24 varloop research checkpoint): llama.cpp ROCm b1374 refuses it ('unknown model architecture', DevLab run 46715576542); b1384 carries the upstream inkling2_loop support and its looped NVFP4 scale fix (skills/loom-kb/arch/llm/moe/inkling2/porting.md)"
   }
  ]
 }

@@ -12,6 +12,10 @@ a system message "Thinking effort level: N" before the first non-system message 
 history ends with <|content_model_end_sampling|>. A tool result's header carries the tool name (the message's own
 name, else the name of the call its tool_call_id answers). The generation prompt is empty: the model opens its own
 channel header, so the raw reply starts with <|message_model|><|content_thinking|> or <|message_model|><|content_text|>.
+Each content part is its own message block (control.loom ink_vision_parts): a text part <|message_user|><|content_text|>
+text<|end_message|>, an image part <|message_user|><|content_image|>IMAGE<|end_message|>. For llama.cpp the image is its
+media marker (an image_url part, or MEDIA inside a string), which mtmd expands to <|content_image|> + the image rows, so the
+renderer writes the marker in place of <|content_image|>IMAGE.
 """
 
 import json
@@ -24,6 +28,7 @@ THINK = "<|content_thinking|>"
 INVOKE = "<|content_invoke_tool_json|>"
 END = "<|end_message|>"
 TERMINAL = "<|content_model_end_sampling|>"
+MEDIA = "<__media__>"   # llama-server's media marker as llamacpp_server.sh pins it (vision_golden.py MARKER)
 ROLE = {"system": SYSTEM, "user": "<|message_user|>", "assistant": MODEL, "tool": TOOL}
 
 
@@ -54,6 +59,21 @@ def tool_declaration(tools):
     return SYSTEM + "tool_declare<|content_xml|>" + compact(specs, True) + END
 
 
+def content_parts(content):
+    """A message's content as control.loom's parts: ("text", str) or ("image", None). A string holding the media marker
+    is the parts around it (vision_golden.py writes MEDIA + question for an image request)."""
+    if isinstance(content, str):
+        pieces = content.split(MEDIA)
+        parts = [("text", pieces[0])] if pieces[0] else []
+        for piece in pieces[1:]:
+            parts.append(("image", None))
+            if piece:
+                parts.append(("text", piece))
+        return parts
+    return [("image", None) if not isinstance(part, str) and part.get("type") in ("image_url", "image") else
+            ("text", part if isinstance(part, str) else part.get("text", "")) for part in content]
+
+
 def simulate(chat, messages, tools=None, gen=False, enable_thinking=None, reasoning_effort=None):
     """control.loom's prompt for messages (+ tools); the generation prompt is empty (gen changes nothing)."""
     effort = reasoning_effort
@@ -80,12 +100,12 @@ def simulate(chat, messages, tools=None, gen=False, enable_thinking=None, reason
         if reasoning:
             parts.append(header + THINK + reasoning + END)
         content = message.get("content")
-        if isinstance(content, str) and (content or not (reasoning or calls)):
-            parts.append(header + TEXT + content + END)
-        elif isinstance(content, list):
-            for part in content:
-                text = part if isinstance(part, str) else part.get("text", "")
-                parts.append(header + TEXT + text + END)
+        if isinstance(content, str) and MEDIA not in content:
+            if content or not (reasoning or calls):
+                parts.append(header + TEXT + content + END)
+        elif content is not None:
+            for kind, text in content_parts(content):
+                parts.append(header + (MEDIA if kind == "image" else TEXT + text) + END)
         parts.extend(call_text(call, True) for call in calls)
         if role == "assistant":
             parts.append(TERMINAL)
