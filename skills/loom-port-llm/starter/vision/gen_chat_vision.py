@@ -542,6 +542,8 @@ def chat_lib(img_beg, img_end, geometry_src, extra_meta=()):
     """extra_meta: names of the metadata words @vision_geometry returns after (width, height, rows) (granite4_vision:
     ANYRES_META); the request metadata is then [width, height, *extra] instead of [width, height]."""
     src = _chat_lib(img_beg, img_end, geometry_src)
+    if not img_beg:   # no begin marker (granite4_vision): no zero-length copy
+        src = src.replace("      buffer.copy %begin[%origin], %scratch[%cursor], %begin_length\n", "", 1)
     if not extra_meta:
         return src
     n = 2 + len(extra_meta); names = [f"%gm_{k}" for k in extra_meta]
