@@ -1,7 +1,7 @@
 """Throughput on fixed workloads, for Loom or llama.cpp (same prompts both sides).
 
 usage: python perf.py URL LABEL [--kind loom|llama|vllm|gufo] [--model MODEL_ID] [--long] [--log perf_log.jsonl] [--reverted]
-                     [--no-campaign] [--repeat-rows N]
+                     [--no-campaign] [--repeat-rows N] [--seed S] [--decode-32k-tokens N]
 Every run appends one row to --log (also with --no-campaign, which only skips the optimization campaign's
 requirements and tracking: make_info.py perf and devlab_perf.sh read those rows).
 
@@ -30,6 +30,12 @@ Completion tokens: every timed decode request logs the tokens it generated (out[
                     ceiling). It is re-requested once with another nonce; still short, the metric is logged as null
                     (missing), never as the inflated rate. Half max_tokens: every decode prompt asks for a long essay,
                     so an early stop is the anomaly, and the timed span stays >= 64 tokens even at max_tokens 128.
+--seed S          fixed prompt nonces (S instead of the clock, also for retries): two servers given the same S decode the
+                    same prompts, so an A/B of two builds of one model program compares the same texts. Greedy drafting
+                    acceptance depends on the text: with clock nonces, 32k acceptance of one package spread 0.30-0.51 across
+                    sessions on BOTH SDKs (SDK 0.3.0 uplift, Dec 2026) and a median of 3 flagged noise as a regression.
+--decode-32k-tokens N  tokens generated after the 32k document (default 128; the SDK uplift uses 512: 128 drafted
+                    tokens are ~40 verify steps, too few for a stable acceptance)
 Warm-up (untimed, logged as warmup_decode_tps): the timed decode request itself with another nonce, so every path
 the first timed request takes (prefill, decode, drafting, lazily loaded weights, first-use kernels) has run once.
 A trivial "Say hi." left the short-prompt decode paying first-use costs (DevLab sweeps measured it 51-60 % below
@@ -85,6 +91,8 @@ ap.add_argument("--repeat-rows", type=int, default=1,
                      "row's value, every repeat is logged in out['samples']")
 ap.add_argument("--thinking", default="off", choices=["off", "on", "template"],
                 help="chat_template_kwargs.enable_thinking sent to BOTH engines (template: send nothing)")
+ap.add_argument("--seed", default=None, help="fixed prompt nonces (default: the clock): same seed, same prompts")
+ap.add_argument("--decode-32k-tokens", type=int, default=128, help="tokens generated after the 32k document (default 128)")
 a = ap.parse_args()
 TH = thinking_extra(a.thinking)
 U, M = a.url, a.model
@@ -121,7 +129,7 @@ def run(content, max_tokens):
 
 ESSAY = "Write a detailed 300-word essay about the history of the printing press."
 out = {"label": a.label, "kind": a.kind, "time": time.strftime("%Y-%m-%d %H:%M:%S"), "thinking": a.thinking}
-nonce = str(time.time())
+nonce = f"seed {a.seed}" if a.seed is not None else str(time.time())
 # warm-up (untimed): the first timed request's own shape, another nonce (no prefix-cache hit on the timed prompt)
 out["warmup_decode_tps"] = round(run(f"[warm-up {nonce}] " + ESSAY, 300)[2], 2)
 
@@ -131,7 +139,7 @@ def decode(key, content, max_tokens):
     (the second time with another nonce); out["completion_tokens"][key]: the tokens of each attempt;
     out["acceptance"][key]: the drafted-token acceptance of the request that counted (Loom)."""
     for attempt in range(2):
-        prompt = content if attempt == 0 else f"[retry {time.time()}] " + content
+        prompt = content if attempt == 0 else f"[retry {nonce if a.seed is not None else time.time()}] " + content
         before = server_draft_counters(U) if a.kind == "loom" else {}
         prompt_tokens, _, dtps, n = run(prompt, max_tokens)
         after = server_draft_counters(U) if before else {}
@@ -213,14 +221,14 @@ elif a.long:
             print(out["prefill_long"][-1], flush=True)
     out["decode_tps_32k"] = long_request("decode_tps_32k", repeats, "decode_tps_32k", "decode_32k",
                                          lambda i: long_prompt("decode_tps_32k", nonce if i == 0 else f"{nonce}.{i}"),
-                                         lambda c: decode("decode_tps_32k", c, 128))
+                                         lambda c: decode("decode_tps_32k", c, a.decode_32k_tokens))
     if out["decode_tps_32k"] is not None:
         out["decode_tps_32k"] = round(out["decode_tps_32k"], 2)
 else:
     out["decode_tps"] = decode("decode_tps", ESSAY, 300)
     out["prefill"] = []
     for n in (1000, 2000):  # short prefills are noisy (scheduling, clocks): median of a.repeats fresh-nonce runs
-        samples = [run(f"[{nonce} {i} {random.random()}] Summarize this documentation in one sentence.\n\n" + doc(n), 4) for i in range(a.repeats)]
+        samples = [run(f"[{nonce} {i} {random.random() if a.seed is None else ''}] Summarize this documentation in one sentence.\n\n" + doc(n), 4) for i in range(a.repeats)]
         pps = sorted(x[1] for x in samples)
         out["prefill"].append({"prompt_tokens": samples[0][0], "prefill_tps": round(pps[len(pps) // 2], 1),
                                "min": round(pps[0], 1), "max": round(pps[-1], 1), "n": len(pps)})

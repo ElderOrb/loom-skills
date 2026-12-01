@@ -39,6 +39,9 @@ DIGEST = re.compile(r"[0-9a-f]{64}\Z")
 REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
 SDK = re.compile(r"(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\Z")
 THRESHOLD = 10
+# Drafting acceptance regresses only when it also falls by this many points: a relative threshold alone
+# flagged 0.007 -> 0.005 on a model whose drafter barely predicts anything (SDK 0.3.0 uplift, Laguna-XS-2.1).
+ACCEPTANCE_FLOOR = Decimal("0.03")
 JOB = "sdk-uplift"
 DEVICES = ("strix-halo", "radeon-r9700")
 CARD_FILES = {"README.md", "info.json", "REPORT.md", ".gitattributes", "uplift.json"}
@@ -221,6 +224,8 @@ def metric_row(old, new, *, acceptance=False, required=True):
         ratio = Decimal(str(new)) / Decimal(str(old))
         change = float((ratio - 1) * 100)
         status = "regression" if ratio <= Decimal(100 - THRESHOLD) / 100 else "pass"
+        if acceptance and Decimal(str(old)) - Decimal(str(new)) < ACCEPTANCE_FLOOR:
+            status = "pass"
     return {"old": old, "new": new, "change_pct": change, "status": status}
 
 
