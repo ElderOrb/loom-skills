@@ -971,9 +971,18 @@ print('gufo', k, [x.get(k) for x in r if x.get(k)], 'median', round(st.median(v)
       renv=$("$T" -c "import json, sys; print(' '.join(f'{k}={x}' for k, x in ((json.load(open(sys.argv[1])).get('resolved') or {}).get('env') or {}).items() if x is not None))" "$D/$p1/pkg/llm_config.json" 2>/dev/null)
       # Test discovery resolves pkg/program relative to the config. Keep it within this variant.
       if [ ! -f "$D/$p1/cfg.json" ]; then cp "$D/cfg.json" "$D/$p1/cfg.json" || exit 1; fi
+      # A package whose presets select different program sets (model.json "programs": e.g. chat-r9700 -> program/rdna4/):
+      # the cases test the llm.loom of the preset this runner serves (a fixture package whose program/ is that set's directory)
+      kpkg=$D/$p1/pkg; kcfg=$D/$p1/cfg.json
+      klib=$("$T" -c "import json, sys, pathlib; m = json.load(open(sys.argv[1])); p = m['presets'][sys.argv[2] or next(iter(m['presets']))]; prov = p.get('programs'); libs = ((m.get('programs') or {}).get(prov) or {}).get('libraries') or [] if isinstance(prov, str) else []; print(next((l for l in libs if pathlib.Path(l).name == 'llm.loom'), ''))" "$kpkg/model.json" "$(pkg_preset "$kpkg/model.json")") || klib=""
+      if [ -n "$klib" ] && [ "$klib" != program/llm.loom ] && [ -f "$kpkg/$klib" ]; then
+        kfx=$D/$p1/kt-fixture; rm -rf "$kfx"; mkdir -p "$kfx/pkg"; cp "$kcfg" "$kfx/cfg.json"
+        for f in "$kpkg"/*; do b=$(basename "$f"); if [ "$b" = program ]; then ln -s "$kpkg/$(dirname "$klib")" "$kfx/pkg/program"; else ln -s "$f" "$kfx/pkg/$b"; fi; done
+        echo "kernel tests of $klib (the preset this runner serves)"; kpkg=$kfx/pkg; kcfg=$kfx/cfg.json
+      fi
       ( cd "${KIT[$p1]}" && env $renv $kenv LLM_DRAFT="$("$T" -c "import json, sys; print(json.dumps(json.load(open(sys.argv[1])).get('draft')))" "$D/$p1/pkg/llm_config.json")" \
-          "$T" make_kernel_tests.py "$D/$p1/cfg.json" "$kt" ) > "$out/ktest_make_$p1.log" 2>&1 || { tail "$out/ktest_make_$p1.log"; res[$s]=ERROR; continue; }
-      "${KIT[$p1]}/run_kernel_tests.sh" "$D/$p1/pkg" "$kt" > "$out/ktest_$p1.log" 2>&1; rc=$?
+          "$T" make_kernel_tests.py "$kcfg" "$kt" ) > "$out/ktest_make_$p1.log" 2>&1 || { tail "$out/ktest_make_$p1.log"; res[$s]=ERROR; continue; }
+      "${KIT[$p1]}/run_kernel_tests.sh" "$kpkg" "$kt" > "$out/ktest_$p1.log" 2>&1; rc=$?
       grep -v "^PASS" "$out/ktest_$p1.log" | tail -15
       tot=$(grep -oE "^[0-9]+/[0-9]+ passed" "$out/ktest_$p1.log" | tail -1)
       res[$s]="$([ $rc = 0 ] && [ -n "$tot" ] && [ "${tot%%/*}" = "$(echo "${tot#*/}" | cut -d' ' -f1)" ] && echo PASS || echo FAIL) ($tot; $(grep -c '^SKIP' "$out/ktest_$p1.log") skipped)";;
