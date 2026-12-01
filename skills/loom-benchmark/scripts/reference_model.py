@@ -3,7 +3,8 @@
 Most packages serve a GGUF llama.cpp loads as is, and the gates use it. A package whose GGUF is in a layout mainline
 llama.cpp cannot read (Inkling-2-Mini: Unsloth's compact inkling2 layout) has an entry keyed by its checkpoint: the
 publisher's mainline-layout file of the same tensors at the same revision, pinned by sha256, and the oldest llama.cpp
-release that serves it correctly.
+release that serves it correctly. An entry without "reference" only sets that release: the package's own GGUF is already
+in the mainline layout, but older releases cannot load its architecture (inkling2_loop before b1384).
 
 usage: reference_model.py PKG --cache DIR [--tag TAG]
   prints the local path of the reference GGUF (downloaded into DIR once, its sha256 checked every time), or nothing
@@ -28,17 +29,19 @@ def read_json(path):
         return json.load(f)
 
 
-def package_checkpoint(pkg):
-    """(repository@revision, gguf file name) of the checkpoint the package serves, or (None, None)."""
-    model, cfg = (read_json(os.path.join(pkg, f)) for f in ("model.json", "llm_config.json"))
+def package_checkpoint(pkg, model=None, cfg=None):
+    """(repository@revision, gguf file name) of the checkpoint the package serves, or (None, None). PKG is a package
+    directory, or None with its model.json and llm_config.json given as MODEL and CFG."""
+    if pkg is not None:
+        model, cfg = (read_json(os.path.join(pkg, f)) for f in ("model.json", "llm_config.json"))
     ck = (model.get("origins") or {}).get("checkpoint") or {}
     if ck.get("kind") != "hf" or not ck.get("repository") or not cfg.get("gguf"):
         return None, None
     return f"{ck['repository']}@{ck.get('revision') or ''}", os.path.basename(cfg["gguf"])
 
 
-def lookup(pkg, table=TABLE):
-    checkpoint, gguf = package_checkpoint(pkg)
+def lookup(pkg, table=TABLE, model=None, cfg=None):
+    checkpoint, gguf = package_checkpoint(pkg, model, cfg)
     if not checkpoint:
         return None
     for entry in read_json(table)["models"]:
@@ -61,6 +64,13 @@ def check_tag(entry, tag):
     if have is None or have < release_number(need):
         return f"the reference needs llama.cpp ROCm {need} or newer, the job runs {tag!r} ({entry['why']})"
     return None
+
+
+def llamacpp_floor(tag, model, cfg, table=TABLE):
+    """TAG, or the package's entry's llamacpp_min when that release is newer: the llama.cpp a job's gates must run."""
+    need = (lookup(None, table, model, cfg) or {}).get("llamacpp_min")
+    have = release_number(tag)
+    return need if need and (have is None or have < release_number(need)) else tag
 
 
 def sha256_of(path):
@@ -113,6 +123,9 @@ def main(argv=None):
     if why:
         print(f"reference_model: {why}", file=sys.stderr)
         return 1
+    if "reference" not in entry:   # the package's own GGUF, on a new enough llama.cpp
+        print(f"reference_model: {entry['checkpoint']} {entry['gguf']}: the package's own GGUF on {a.tag}", file=sys.stderr)
+        return 0
     try:
         path = fetch(entry, a.cache)
     except Exception as x:  # noqa: BLE001 - one message for the job log
