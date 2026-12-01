@@ -50,6 +50,8 @@ jobs:
         run: |
           bash -n .github/scripts/devlab_uplift.sh
           bash -n .github/scripts/devlab_perf.sh
+          # Only non-excluded Loom LLM packages are uplifted; a refusal stops here (no DevLab job, no issue).
+          python3 fleet/uplift_eligibility.py "$MODEL_REPO"
           python3 fleet/uplift_qualify.py plan --repo "$MODEL_REPO" --revision "$BASELINE_REVISION" \
             --candidate-sdk "$CANDIDATE_SDK" --generator-revision "$GITHUB_SHA" \
             --gufo-bundle-run "$GUFO_RUN" --output plan
