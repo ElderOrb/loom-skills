@@ -272,7 +272,8 @@ fetch_card() {   # fetch_card REF -> sets CARD_DIR, CARD_BASE, CARD_REV: the car
     # a card with several presets (the R9700's `<first>-r9700`) needs one named: install the first (the default), then add the others' blocks
     # to the installed model.json (same variant and programs, so they only name other execution settings): both can then be served
     curl -fsSL --retry 3 "$bs/model.json" -o "$out/model_card.json" || { echo "FAIL: no model.json in $r"; exit 1; }
-    pf=$(python3 -c "import json,sys; p=list(json.load(open(sys.argv[1]))['presets']); print('--preset=' + p[0] if len(p) > 1 else '')" "$out/model_card.json")
+    # a device preset with its own program set (model.json "programs", e.g. chat-r9700 -> program/rdna4/) is the one fetched on its device
+    pf=$(python3 -c "import json,sys; p=json.load(open(sys.argv[1]))['presets']; f=next(iter(p)); d=f+sys.argv[2]; print('--preset=' + (d if d in p and p[d].get('programs') != p[f].get('programs') else f) if len(p) > 1 else '')" "$out/model_card.json" "$RSUF")
     # LOCAL_HF_CACHE=1 (a dev machine, not a runner): the weights come from (and stay shared with) the user's own HF cache,
     # never a second download or copy of a multi-GB GGUF
     if [ "${LOCAL_HF_CACHE:-0}" = 1 ]; then hfh=${HF_HOME:-$HOME/.cache/huggingface}; mat=share; else hfh=$WORK/hf-home; mat=copy; fi
@@ -281,9 +282,8 @@ fetch_card() {   # fetch_card REF -> sets CARD_DIR, CARD_BASE, CARD_REV: the car
 import json, sys
 src, dst = json.load(open(sys.argv[1])), json.load(open(sys.argv[2]))
 for n, p in src["presets"].items():
-    if n not in dst["presets"]:
-        assert p["variant"] in dst["variants"] and p["programs"] in dst["programs"], f"preset {n} needs another variant or program set"
-        dst["presets"][n] = p
+    if n not in dst["presets"] and p["variant"] in dst["variants"] and p["programs"] in dst["programs"]:
+        dst["presets"][n] = p   # a preset of another program set is not installed (another device's)
 json.dump(dst, open(sys.argv[2], "w"), indent=1)
 print("presets:", list(dst["presets"]))
 EOF
