@@ -30,7 +30,7 @@ def patch_control(text, custom_chat, vcfg, vc):
     else:
         F = PP.FAMILY[fam]; extra_meta = ()
         geo = GCV.geometry(fam, vc["patch"], F["merge"], F["tokens"][0], F["tokens"][1], F["half_even"])
-    fn ="generic_chat_message" if custom_chat else "chat_message"
+    fn = "generic_chat_message" if custom_chat else "chat_message"
     # 1. content: text parts + image markers (llama.cpp's join) instead of text-only parts
     text = _sub(text, '''  %raw_text = scf.if %has_parts -> (buffer) {
     %joined = func.call @text_parts(%content, %parts, %part_count) : (buffer, buffer, i64) -> (buffer)
@@ -45,6 +45,14 @@ def patch_control(text, custom_chat, vcfg, vc):
   } else {
     scf.yield %content, %vision_none, %vision_zero : buffer, buffer, i64
   }''')
+    if "@user_prefix_parts" in text:   # build.patch_parts_prefix: llama-server renders a part list holding an image as
+        # string content (the full, indented prefix), so only an image-free part list takes the short prefix
+        text = _sub(text, "  } else {\n    scf.yield %content, %vision_none, %vision_zero : buffer, buffer, i64\n  }\n",
+                    "  } else {\n    scf.yield %content, %vision_none, %vision_zero : buffer, buffer, i64\n  }\n"
+                    "  %vision_absent = scalar.cmpi eq, %vision_count, %vision_zero : i64\n"
+                    "  %short_prefix = scalar.andi %has_parts, %vision_absent : i1\n")
+        text = _sub(text, "scf.select %has_parts, %user_prefix_short,", "scf.select %short_prefix, %user_prefix_short,")
+        text = _sub(text, "scf.select %has_parts, %assistant_prefix_short,", "scf.select %short_prefix, %assistant_prefix_short,")
     text = _sub(text, "  func.return %fragment, %next, %empty, %zero64 : buffer, i64, buffer, i64",
                 '''  func.call @vision_locate(%fragment, %vision_plan, %vision_count) : (buffer, buffer, i64)
   func.return %fragment, %next, %vision_plan, %vision_count : buffer, i64, buffer, i64''')

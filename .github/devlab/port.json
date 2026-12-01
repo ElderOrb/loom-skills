@@ -1,7 +1,7 @@
 {
- "_comment": "End-to-end ports on DevLab (.github/scripts/port_e2e.sh). Granite Vision 5.0 4B with image input (granite4_vision projector: anyres tiles, WindowQFormer, DeepStack map) from our own GGUF + F16 mmproj converted from ibm-granite/granite-vision-5.0-4b, from scratch (REFERENCE=off); the vision gate compares with llama.cpp on the same files. SMOKE_SOFT: the text side's tool-call smoke failure (lane T) must not hide the gates.",
+ "_comment": "End-to-end ports on DevLab (.github/scripts/port_e2e.sh). Granite Vision 5.0 4B with image input (granite4_vision projector) from our own GGUF + F16 mmproj converted from ibm-granite/granite-vision-5.0-4b, from scratch (REFERENCE=off); the vision gate compares with llama.cpp on the same files.",
  "jobs": [
   {"name": "granite-vision-5-image", "spec": "loom-fun/granite-vision-5.0-4b-GGUF:granite-vision-5.0-4b-Q4_K_M.gguf", "reference": "off", "model_id": "ibm-granite/granite-vision-5.0-4b",
-   "env": {"TOKENIZER_REPO": "ibm-granite/granite-vision-5.0-4b", "SMOKE_SOFT": "1"}}
+   "env": {"TOKENIZER_REPO": "ibm-granite/granite-vision-5.0-4b"}}
  ]
 }

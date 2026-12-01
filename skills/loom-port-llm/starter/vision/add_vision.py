@@ -102,7 +102,7 @@ def main():
                      f"{mapping} and hidden {cfg['hidden']} do not use slices 1..{nb - 1} once each")
         block["deepstack"] = nb - 1
         block["deepstack_map"] = pairs   # [after trunk layer, slice]
-    fmt =(cfg.get("chat") or {}).get("call_format")
+    fmt = (cfg.get("chat") or {}).get("call_format")
     if fmt in END_STATES:
         block["end_states"] = END_STATES[fmt]
     cfg["vision"] = block
