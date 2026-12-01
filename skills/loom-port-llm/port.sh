@@ -335,8 +335,9 @@ grep -q "^FAIL\|Traceback" ktest.log && { echo "STOP: kernel tests failed (ktest
 fi
 vmm=$("$T" -c "import json; print((json.load(open('cfg.json')).get('vision') or {}).get('mmproj', ''))")
 if [ -n "$vmm" ]; then   # vision kernels vs NumPy, then the whole encoder vs ref_vit.py at a small size
-  side=$("$T" -c "import sys; sys.path.insert(0, '$K/vision'); import encoder, preprocess as P; c = encoder.config('$vmm'); print(4 * c['patch'] * P.FAMILY[c['family']]['merge'])")
-  VENV=$venv "$K/vision/tests/run_tests.sh" "$vmm" "$side" "$side" > vtest.log 2>&1; rc=$?; grep -c "^PASS" vtest.log | sed 's/^/vision kernel tests passed: /'; tail -1 vtest.log
+  # H W: a square of 4 x 4 merged patches; anyres (granite4_vision): a 4:3 source image (an overview + 2 x 2 tiles, unpadded rows)
+  hw=$("$T" -c "import sys; sys.path.insert(0, '$K/vision'); import encoder, preprocess as P; c = encoder.config('$vmm'); s = 4 * c['patch'] * P.FAMILY[c['family']]['merge'] if c['family'] in P.FAMILY else 0; print(f'{s} {s}' if s else '480 640')")
+  VENV=$venv "$K/vision/tests/run_tests.sh" "$vmm" $hw > vtest.log 2>&1; rc=$?; grep -c "^PASS" vtest.log | sed 's/^/vision kernel tests passed: /'; tail -1 vtest.log
   [ $rc = 0 ] || { echo "STOP: vision tests failed (vtest.log); see the loom-kb vision node (`kb.py route --facets vision`)"; exit 5; }
 fi
 
