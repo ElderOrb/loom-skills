@@ -469,5 +469,43 @@ class GpuCoverageTests(unittest.TestCase):
         # Seeded prefill prompts of different sizes must not share a prefix (doc(1000) is a prefix of doc(2000)).
         self.assertIn('f"[{nonce} {n} {i} ', text)
 
+class CarriedCandidateTests(unittest.TestCase):
+    """A package the kit of this commit cannot regenerate is uplifted with its own published programs."""
+
+    def document(self, generator):
+        fixture = ROOT / "skills/loom-benchmark/scripts/card/test/r9700/pkg"
+        model, lock = (uplift.load(fixture / name) for name in ("model.json", "model.json.lock"))
+        cfg = {**uplift.load(fixture / "llm_config.json"), "generator": generator}
+        request = {"device": "strix-halo", "baseline_repo": "loom-fun/unsloth-Qwen3-0.6B-loom",
+                   "baseline_revision": "c" * 40, "candidate_sdk_selector": "0.3.0"}
+        info = {"devices": {"strix-halo": {"gates": {"compare": {"status": "pass"}},
+                                           "performance": {"sessions": [{"metrics": {"decode": {"loom": 90}}}]}}}}
+        return request, uplift.job_document(request, model, cfg, info, lock)["jobs"][0]
+
+    def test_modified_kit_carries_the_published_programs(self):
+        request, job = self.document({"skills_commit": "unknown", "kit": {"example": None, "modified": True}})
+        self.assertEqual(request["candidate_source"], "carried")
+        staging = {v["name"]: v for v in job["variants"]}["staging"]
+        self.assertTrue(staging["carry"])
+        self.assertEqual(staging["card"], f"{request['baseline_repo']}@{request['baseline_revision']}")
+        self.assertEqual(staging["sdk"], "0.3.0")
+        self.assertNotIn("build", staging)
+
+    def test_reproducible_kit_is_rebuilt(self):
+        request, job = self.document({"skills_commit": "a" * 40, "kit": {"example": None, "modified": False}})
+        self.assertNotIn("candidate_source", request)
+        self.assertIn("build", {v["name"]: v for v in job["variants"]}["staging"])
+        self.assertTrue(uplift.card_lib.kit_reproducible({}))   # no stamp: built before the field existed
+
+    def test_measurement_stop_names_the_failing_step(self):
+        with tempfile.TemporaryDirectory() as folder:
+            log = Path(folder) / "measurement.log"
+            log.write_text("== build staging: env ; build.py --draft dflash\n--draft dflash needs the drafter GGUF\n"
+                           "FAIL: build staging\ndevlab_perf.sh: servers stopped\n")
+            self.assertEqual(uplift.measurement_stop(log),
+                             "DevLab measurement stopped: build staging. --draft dflash needs the drafter GGUF")
+            self.assertIn("stopped before", uplift.measurement_stop(Path(folder) / "absent.log"))
+
+
 if __name__ == "__main__":
     unittest.main()

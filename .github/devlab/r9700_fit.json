@@ -407,6 +407,18 @@
   "n_exp": 0
  },
  {
+  "slug": "unsloth-Inkling-2-Mini-loom",
+  "w": 22806069616,
+  "kv": 9663676416,
+  "kv32": 1207959552,
+  "kvpp": 36864,
+  "ctx": 262144,
+  "mem": null,
+  "need": 34469746032.0,
+  "verdict": "fits (reduced ctx)",
+  "n_exp": 0
+ },
+ {
   "slug": "unsloth-Llama-3.2-3B-Instruct-loom",
   "w": 2395865088,
   "kv": 15032385536,

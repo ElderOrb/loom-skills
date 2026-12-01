@@ -19,9 +19,10 @@ if request["generator_revision"] != sys.argv[2]:
 PY
 job=sdk-uplift
 perf_rc=0
-bash "$here/.github/scripts/devlab_perf.sh" "$plan/experiment.json" "$job" || perf_rc=$?
+# The output is kept: when the measurement stops early (a failed build, SDK install, fetch), collect reports its FAIL line.
+bash "$here/.github/scripts/devlab_perf.sh" "$plan/experiment.json" "$job" > >(tee "$result/measurement.log") 2>&1 || perf_rc=$?
 echo "DevLab measurement exit code: $perf_rc"
 if [ -d "$WORK/$job/out" ]; then
   cp -a "$WORK/$job/out" "$result/out"
 fi
-python3 "$here/fleet/uplift_qualify.py" collect --plan "$plan" --job-dir "$WORK/$job" --output "$result"
+python3 "$here/fleet/uplift_qualify.py" collect --plan "$plan" --job-dir "$WORK/$job" --output "$result" --measurement-log "$result/measurement.log"

@@ -451,6 +451,12 @@ for k in ("draft", "drafter", "assistant"):
         c[k]["gguf"] = par(c[k]["gguf"])
 json.dump(c, open(os.path.join(pkg, "llm_config.json"), "w"), indent=1)
 EOF
+    # "carry": true (an SDK uplift of a package the kit cannot regenerate, fleet/uplift_qualify.py): the published programs on the
+    # variant's SDK, with that SDK version's mechanical program migration (skills/loom-migrate/versions)
+    if [ "$(qv "$v" "print(v.get('carry') is True)")" = True ] && [ "$(qv "$v" "print(v.get('sdk', ''))")" = "0.3.0" ]; then
+      rm -rf "$pkg/program" && cp -rL "$vcard/program" "$pkg/program" || exit 1   # its own files: the card's stay as published (the baseline serves them)
+      "$T" "$here/skills/loom-migrate/scripts/sdk030_proposal_counts.py" "$pkg" || { echo "FAIL: SDK 0.3.0 program migration of $v"; exit 1; }
+    fi
   fi
   # ablation: every kernel.launch in PROGRAM matching REGEX ("PROGRAM:REGEX", PROGRAM * = any) runs twice
   "$T" - "$pkg/program/llm.loom" "$(qv "$v" "print(json.dumps(v.get('double') or []))")" <<'EOF'

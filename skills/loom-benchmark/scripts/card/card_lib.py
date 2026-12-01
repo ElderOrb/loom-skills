@@ -866,6 +866,16 @@ def recorded_quick_start(info, facts, gpu):
     return quick_start(info, facts, gpu)
 
 
+def kit_reproducible(cfg):
+    """Whether this checkout's kit can regenerate a package, from its llm_config.json generator stamp: not when the stamp says
+    the kit was hand-modified ("kit": {"modified": true}: Inkling-2, TML varloop) or the programs came from no known loom-skills
+    commit ("skills_commit": "unknown": a custom package such as SenseNova). Such a package is not rebuilt: fit.py sizes it from
+    its own programs (loom-port-llm/starter/package_sizing.py) and an SDK uplift carries its published programs
+    (fleet/uplift_qualify.py). A package without a stamp (built before the field existed) counts as reproducible."""
+    gen = cfg.get("generator") or {}
+    return (gen.get("kit") or {}).get("modified") is not True and gen.get("skills_commit") != "unknown"
+
+
 def package_weight_bytes(model, lock):
     """Bytes of every parameter file model.json loads (model, drafter, projector ...; each origin once), from model.json.lock sizes; None when a size is missing."""
     locked = {f["origin"]: f.get("size") for f in (lock or {}).get("files", [])}

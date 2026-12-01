@@ -27,6 +27,11 @@ on the row as "ctx_cap" and "<runner key>_execution" for the readers. A row of a
 sets one.
 A new device's table starts without these blocks (n_exp is seeded from another device's table: --seed).
 GGUFs may be header-only stubs (sparse files of the right size): only headers are read.
+A package this checkout's kit cannot regenerate (card_lib.kit_reproducible: a "modified" kit or an unknown generator commit: Inkling-2, TML varloop) is not
+rebuilt: the same fields are read from its published programs (skills/loom-port-llm/starter/package_sizing.py: llm.loom's largest program
+scratch, the bytes @llm_storage requests per pool position and without one, the parameter files' sizes from model.json.lock); --from-package
+does that for every package. On the fleet's rebuildable packages the two agree: kv/pos exactly, w within 1-2 % (the package count adds the
+storage's small non-pool buffers).
 --approx: no build; the verdicts of the fleet on DEVICE from the sizing columns of another table (--from, default the R9700's): `w` can be a little
 larger than the default preset needs (the table was sized at the R9700's prefill chunk). Good enough to plan a first wave.
 """
@@ -39,8 +44,11 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
 sys.path.insert(0, os.path.join(ROOT, "skills", "loom-port-llm"))
+sys.path.insert(0, os.path.join(ROOT, "skills", "loom-port-llm", "starter"))
 sys.path.insert(0, os.path.join(ROOT, "skills", "loom-benchmark", "scripts", "card"))
 import card_lib  # noqa: E402
+
+import package_sizing  # noqa: E402
 
 registry = card_lib.registry
 KERNEL_CTX = 262144
@@ -82,6 +90,14 @@ def approx(a):
     print(a.device, "memory", registry.device(a.device).get("memory_bytes"), n)
 
 
+def kit_reproducible(pkg):
+    """card_lib.kit_reproducible of the package's llm_config.json (no config: True, the build reports what is missing)."""
+    try:
+        return card_lib.kit_reproducible(json.load(open(os.path.join(pkg, "llm_config.json"))))
+    except (OSError, ValueError):
+        return True
+
+
 def build_table(a):
     import sweep_compile as sc
     GPU = a.device
@@ -109,9 +125,19 @@ def build_table(a):
         # a package with the device's execution block is served from its `<first><suffix>` preset: size the program scratch at that preset's prefill chunk and rows
         rule = card_lib.scope_execution(slug, GPU)   # exec.* of the scope rules (model node, family ...)
         rx = {k: rule[k] for k in card_lib.EXEC_KEYS if k in rule} or o.get(XKEY) or {}
-        ok, msg, _ = sc.build(slug, f"{a.pkgs}/{slug}", w, ("--sizing-json", sizing,
-                              *(("--prefill", str(rx["prefill_capacity"])) if rx.get("prefill_capacity") else ()),
-                              *(("--rows", str(rx["rows"])) if rx.get("rows") else ())))
+        pkg = f"{a.pkgs}/{slug}"
+        if a.from_package or not kit_reproducible(pkg):
+            # a package this checkout's kit cannot regenerate (a hand-extended kit, a custom architecture): what the published
+            # programs allocate (package_sizing.py), not what a rebuild with the standard kit would
+            try:
+                json.dump(package_sizing.package_sizing(pkg, rx.get("prefill_capacity"), rx.get("rows")), open(sizing, "w"))
+                ok, msg = True, None
+            except (OSError, KeyError, ValueError, StopIteration) as e:
+                ok, msg = False, f"package sizing: {e}"
+        else:
+            ok, msg, _ = sc.build(slug, pkg, w, ("--sizing-json", sizing,
+                                  *(("--prefill", str(rx["prefill_capacity"])) if rx.get("prefill_capacity") else ()),
+                                  *(("--rows", str(rx["rows"])) if rx.get("rows") else ())))
         if not ok or not os.path.exists(sizing):
             print(f"{slug}: no sizing ({msg or 'catalog kit'}): previous row kept", file=sys.stderr)
             if o and o.get("w") is not None:
@@ -167,6 +193,8 @@ def main(argv=None, device=None):
     ap.add_argument("--approx", action="store_true", help="no builds: verdicts from another device's sizing columns (--from)")
     ap.add_argument("--from", dest="src", default=None, help="--approx: the table to read (default: the R9700's)")
     ap.add_argument("--json", action="store_true")
+    ap.add_argument("--from-package", action="store_true", help="size every package from its published programs (package_sizing.py), "
+                    "no rebuild (the default for a package whose kit this checkout cannot reproduce)")
     a = ap.parse_args(argv)
     if not a.approx and card_lib.GPUS[a.device]["memory_bytes"] is None:
         sys.exit(f"{a.device}: no memory_bytes (the package's own memory is used): no fit table")

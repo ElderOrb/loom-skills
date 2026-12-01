@@ -22,11 +22,13 @@ for directory in (
     ROOT / ".github/scripts",
     ROOT / "skills/loom-benchmark/scripts/card",
     ROOT / "skills/loom-setup/scripts",
+    ROOT / "skills/loom-port-llm/starter",
 ):
     sys.path.insert(0, str(directory))
 
 import ab_jobs
 import card_lib
+import package_sizing
 from build_fleet import normalize as normalize_program
 from make_info import acceptance as gate_acceptance, loom_sessions, read_rows
 from publish_package import portable_config
@@ -173,6 +175,27 @@ def serving_memory(info, facts_memory, gpu):
     return card_lib.gpu_memory(info, facts_memory, gpu) or card_lib.GPUS[gpu]["memory_bytes"]
 
 
+def package_budget(repo, revision, model, lock, cfg):
+    """The --memory_bytes the pinned package needs at its default preset when no card or package records one: what
+    build.py prints for a package it generates (weights + workspace + recurrent state + KV at the preset's context),
+    read from the published programs (package_sizing.py: llm.loom's largest program scratch, @llm_storage's bytes)."""
+    with tempfile.TemporaryDirectory() as folder:
+        pkg = Path(folder)
+        for name, value in (("model.json", model), ("model.json.lock", lock), ("llm_config.json", cfg)):
+            write(pkg / name, value)
+        _, *programs = package_sizing._preset_files(model, folder)
+        token = os.environ.get("HF_TOKEN")
+        for path in programs:
+            rel = os.path.relpath(path, folder)
+            request = Request(f"https://huggingface.co/{repo}/resolve/{revision}/{rel}",
+                              headers={"Authorization": f"Bearer {token}"} if token else {})
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+            with urlopen(request, timeout=300) as response, open(path, "wb") as out:
+                shutil.copyfileobj(response, out)
+        z = package_sizing.package_sizing(folder)
+    return int(z["weights_bytes"] + z["workspace_bytes"] + z["recurrent_bytes"] + z["kv_bytes_per_position"] * z["context"])
+
+
 def job_document(request, model, cfg, info, lock, bundle_run=None, shared_presets=None):
     gpu = request["device"]
     org, slug = request["baseline_repo"].split("/")
@@ -197,6 +220,9 @@ def job_document(request, model, cfg, info, lock, bundle_run=None, shared_preset
     if not any(entry["repo"].endswith(f"/{slug}") for entry in nightly):
         manifest = load(ROOT / "fleet/manifest.json")["models"].get(slug, {})
         mem = serving_memory(info, facts["memory_bytes"], gpu)
+        if mem is None and card_lib.GPUS[gpu]["memory_bytes"] is None:
+            # unified memory and no recorded budget (TML-d24): the budget the package's own programs need
+            mem = package_budget(request["baseline_repo"], revision, model, lock, cfg)
         if type(mem) is not int or mem < 1:
             raise ValueError(f"{slug}: the pinned card does not record its serving memory on {gpu}")
         extra[slug] = {"memory_bytes": mem, "kit": manifest.get("kit")}
@@ -256,6 +282,16 @@ def job_document(request, model, cfg, info, lock, bundle_run=None, shared_preset
         variant["execution"] = {"draft_depth": 0} if nodraft else {}
         if "build" in variant:
             variant["preset_execution"] = presets
+    if not card_lib.kit_reproducible(cfg):
+        # The kit of this commit cannot regenerate the package (a hand-modified kit, a custom package): the candidate is the
+        # published package itself on the new SDK, with the SDK version's mechanical program migration
+        # (skills/loom-migrate/versions: 0.2.0 -> 0.3.0 keeps text-service-v1 programs, weights and tokenizer).
+        request["candidate_source"] = "carried"
+        for variant in job["variants"]:
+            if "build" in variant:
+                for key in ("build", "build_args", "ref"):
+                    variant.pop(key, None)
+                variant.update(card=pinned_ref, carry=True)
     job["steps"] = [step for step in job["steps"] if not step.startswith("textmatch:")]
     job["steps"] += ["func:fun", "ktest:fun", "gates:fun:full"]
     if "over_capacity" in previous:
@@ -450,15 +486,21 @@ def stage_package(local, out, baseline_model, baseline_lock, candidate_install, 
     model = sdk_package.carry_over(baseline_model, load(local / "model.json"))
     cfg = portable_config(load(local / "llm_config.json"))
     generator = cfg["generator"]
-    if generator["skills_commit"] != request["generator_revision"] or generator.get("dirty") or generator.get("dirty_choices"):
+    carried = request.get("candidate_source") == "carried"
+    if carried:
+        # The published programs, migrated by the dispatched commit: the generator stamp stays the programs' own.
+        generator["sdk_migration"] = {"skills_commit": request["generator_revision"], "from_sdk": request["baseline_sdk"],
+                                      "from": f"{request['baseline_repo']}@{request['baseline_revision']}"}
+    elif generator["skills_commit"] != request["generator_revision"] or generator.get("dirty") or generator.get("dirty_choices"):
         raise ValueError("candidate generator provenance does not match the clean dispatched commit")
     # The wheel pins the toolchain. Optional branch and commit lookups can differ
     # between runners even when the installed wheel matches byte for byte.
     sdk = {key: candidate_install[key] for key in ("hrx_loom", "source", "wheel_sha256")}
     if not DIGEST.fullmatch(sdk["wheel_sha256"]):
         raise ValueError("candidate SDK did not record the installed wheel fingerprint")
-    validate_install(generator.get("hrx_loom", {}), sdk)
-    generator["hrx_loom"] = dict(sdk)
+    if not carried:
+        validate_install(generator.get("hrx_loom", {}), sdk)
+        generator["hrx_loom"] = dict(sdk)
     cfg["sdk"] = sdk
     if baseline_lock.get("scope", "assets") != "assets":
         raise ValueError("the pinned card does not have an asset-only lock")
@@ -658,6 +700,19 @@ def cmd_prepare_results(args):
     return 0
 
 
+def measurement_stop(path):
+    """Why DevLab stopped before it wrote its results: the measurement's last FAIL line and the line before it (the failing
+    command's own message, e.g. a build error), from the captured measurement output."""
+    lines = [line.strip() for line in (path.read_text(encoding="utf-8", errors="replace").splitlines()
+                                       if path and path.is_file() else []) if line.strip()]
+    fails = [i for i, line in enumerate(lines) if line.startswith("FAIL")]
+    if not fails:
+        return "DevLab stopped before it recorded results. See the device job's measurement step."
+    i = fails[-1]
+    cause = f" {lines[i - 1]}" if i and not lines[i - 1].startswith(("==", "FAIL")) else ""
+    return f"DevLab measurement stopped: {lines[i].removeprefix('FAIL: ')}.{cause}"[:4096]
+
+
 def cmd_collect(args):
     request = load(args.plan / "request.json")
     if args.failure_summary:
@@ -685,6 +740,8 @@ def cmd_collect(args):
             write(args.output / "qualification.json", result)
             print(result["summary"])
             return 1
+        if not (out / "summary.json").is_file():
+            raise ValueError(measurement_stop(args.measurement_log))
         pinned = f"{request['baseline_repo']}@{request['baseline_revision']}"
         if (out / "card_revision.txt").read_text(encoding="utf-8").strip() != pinned:
             raise ValueError("DevLab did not fetch the requested baseline commit")
@@ -704,7 +761,8 @@ def cmd_collect(args):
         candidate_programs = (out / "programs_sha256_staging.txt").read_text(encoding="utf-8").strip()
         if card_lib.programs_sha256(candidate) != candidate_programs or not candidate_programs:
             raise ValueError("candidate programs differ from those recorded on DevLab")
-        log = (out / "build_staging.log").read_text(encoding="utf-8")
+        build_log = out / "build_staging.log"   # a carried candidate is not built
+        log = build_log.read_text(encoding="utf-8") if build_log.is_file() else ""
         needs = re.findall(r"serve with --memory_bytes=(\d+)", log)
         memory = int(needs[-1]) if needs else None
         dest = args.output / "package"
@@ -745,6 +803,7 @@ def main():
     collect.add_argument("--job-dir", required=True, type=Path)
     collect.add_argument("--output", required=True, type=Path)
     collect.add_argument("--failure-summary", help="record a runner setup failure before measurement started")
+    collect.add_argument("--measurement-log", type=Path, help="the captured DevLab measurement output (why it stopped early)")
     prepare = actions.add_parser("prepare-results")
     prepare.add_argument("--plan", required=True, type=Path)
     prepare.add_argument("--artifacts", required=True, type=Path)
