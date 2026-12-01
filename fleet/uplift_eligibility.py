@@ -4,7 +4,7 @@
 usage: uplift_eligibility.py REPO_OR_SLUG...   exit 1 (with the reason) when any is not eligible
        uplift_eligibility.py --list            every eligible repo of loom-fun, one per line
 
-An uplift re-qualifies an LLM chat package (llm_config.json, a default preset serving a text service) against
+An uplift re-qualifies a Loom package (model.json; GGUF and source repos have none) that is an LLM chat package (llm_config.json, a default preset serving a text service) against
 DevLab's chat gates. Image packages, and repos listed in fleet/uplift_exclude.json (owner decisions), are refused
 before planning, so the workflow neither runs DevLab jobs for them nor files an uplift issue.
 """
@@ -42,10 +42,12 @@ def ineligible(slug, files, model=None):
     """Why the uplift must not consider the repo SLUG (its file names FILES, its model.json MODEL), or None."""
     if slug in excluded():
         return f"excluded by fleet/uplift_exclude.json: {excluded()[slug]}"
-    if "model.json" in files:
-        kind = default_service_kind(model or {})
-        if "llm_config.json" not in files or kind != "text":
-            return f"not an LLM package (default preset serves {kind or 'no'} service): the uplift qualifies chat models only"
+    if "model.json" not in files:
+        # A GGUF or source-weights repo (granite-vision-5.0-4b-GGUF): no Loom package to re-qualify.
+        return "not a Loom package (no model.json): GGUF and source repos are not uplifted"
+    kind = default_service_kind(model or {})
+    if "llm_config.json" not in files or kind != "text":
+        return f"not an LLM package (default preset serves {kind or 'no'} service): the uplift qualifies chat models only"
     return None
 
 
