@@ -719,5 +719,16 @@
   "llama_spec": "",
   "llama_n_max": null,
   "nmax_src": ""
+ },
+ "loom-fun/ibm-granite-granite-vision-5.0-4b-loom": {
+  "card": "loom-fun/ibm-granite-granite-vision-5.0-4b-loom",
+  "live_kind": "none",
+  "live_depth": null,
+  "choice": "none",
+  "provenance": [],
+  "evidence": "no MTP head in the GGUF; no drafter from IBM or Z-Lab for this model (port.sh find_drafter: none)",
+  "llama_spec": "",
+  "llama_n_max": null,
+  "nmax_src": ""
  }
 }

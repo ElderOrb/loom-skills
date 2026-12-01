@@ -586,6 +586,16 @@
    "kit": "deepseek2",
    "llamacpp": "b1386",
    "features": []
+  },
+  {
+   "repo": "loom-fun/ibm-granite-granite-vision-5.0-4b-loom",
+   "slug": "granite-vision-5.0-4b",
+   "memory_bytes": 23000000000,
+   "kit": null,
+   "llamacpp": "b1393",
+   "features": [
+    "vision"
+   ]
   }
  ]
 }
