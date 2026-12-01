@@ -766,6 +766,7 @@ while [ "$qi" -lt "${#queue[@]}" ]; do
       "$B/llamacpp_server.sh" --stop "$LLAMA_PORT" >/dev/null 2>&1
       ms=(); ids=(); for v in $variants; do ms+=("$D/$v/pkg/model_ab.json"); ids+=("$cardid-$v"); done
       nv=${#ms[@]}; abmem=$(( 11000000000 * nv + 4000000000 )); [ -n "$RDEV" ] && [ "$abmem" -gt "$mem" ] && abmem=$mem
+      [ -z "$RDEV" ] && [ "$mem" -gt "$abmem" ] && abmem=$mem   # a large model's packages: the job's budget for both
       step "image TTFT: one loom-serve with $nv packages ($abmem bytes)"
       "$SV/serve.sh" abserve "$PORT" amdgpu "$abmem" "${ms[@]}" | tail -2
       "$T" "$B/image_ttft.py" "$url" "$(IFS=,; echo "${ids[*]}")" --rounds "${p1:-5}" --json "$out/image_ttft.json" 2>&1 | tee "$out/image_ttft.log" | grep -v "^round"
