@@ -1,5 +1,5 @@
 {
- "_comment": "Diagnostic (Ornith-1.0-9B SDK 0.3.0 uplift, loom-skills#1715): kernel tests on 0.3.0, per-case on a fault; R9700 serve.",
+ "_comment": "Diagnostic 2 (loom-skills#1715): Ornith-1.0-9B staging kernel tests on SDK 0.3.0, repeated after serving, three Strix runners.",
  "card": "loom-fun/unsloth-Ornith-1.0-9B-loom@dff6b66ed20512c86ec2f847bfe78fc6b5589149",
  "kit": null,
  "llama_spec": "matched",
@@ -13,21 +13,18 @@
    "llamacpp": "b1374",
    "llamacpp_vulkan": "b12211",
    "memory_bytes": 22000000000,
-   "name": "strix-ktest",
+   "name": "strix-repeat-0",
    "runner": "strix",
    "sdk": "0.3.0",
    "steps": [
+    "func:staging",
     "ktest:staging",
-    "ktest:fun"
+    "func:staging",
+    "ktest:staging",
+    "ktest:staging"
    ],
    "uplift": true,
    "variants": [
-    {
-     "card": "loom-fun/unsloth-Ornith-1.0-9B-loom@dff6b66ed20512c86ec2f847bfe78fc6b5589149",
-     "execution": {},
-     "name": "fun",
-     "sdk": "card"
-    },
     {
      "build": {},
      "build_args": [
@@ -60,20 +57,18 @@
    "llamacpp": "b1374",
    "llamacpp_vulkan": "b12211",
    "memory_bytes": 22000000000,
-   "name": "strix-ktest-san",
+   "name": "strix-repeat-1",
    "runner": "strix",
    "sdk": "0.3.0",
    "steps": [
+    "func:staging",
+    "ktest:staging",
+    "func:staging",
+    "ktest:staging",
     "ktest:staging"
    ],
    "uplift": true,
    "variants": [
-    {
-     "card": "loom-fun/unsloth-Ornith-1.0-9B-loom@dff6b66ed20512c86ec2f847bfe78fc6b5589149",
-     "execution": {},
-     "name": "fun",
-     "sdk": "card"
-    },
     {
      "build": {},
      "build_args": [
@@ -98,36 +93,26 @@
      },
      "sdk": "0.3.0"
     }
-   ],
-   "env": {
-    "KTEST_LOOM_ARGS": "--sanitizer=access --sanitizer-reporting=report-only"
-   }
+   ]
   },
   {
    "card": "loom-fun/unsloth-Ornith-1.0-9B-loom@dff6b66ed20512c86ec2f847bfe78fc6b5589149",
    "kit": null,
-   "llamacpp": "b1375",
+   "llamacpp": "b1374",
    "llamacpp_vulkan": "b12211",
-   "memory_bytes_r9700": 22000000000,
-   "name": "r9700-serve",
-   "repeat_rows": 3,
-   "runner": "r9700",
+   "memory_bytes": 22000000000,
+   "name": "strix-repeat-2",
+   "runner": "strix",
    "sdk": "0.3.0",
    "steps": [
     "func:staging",
-    "perf:staging:1",
-    "func:fun",
-    "perf:fun:1",
+    "ktest:staging",
+    "func:staging",
+    "ktest:staging",
     "ktest:staging"
    ],
    "uplift": true,
    "variants": [
-    {
-     "card": "loom-fun/unsloth-Ornith-1.0-9B-loom@dff6b66ed20512c86ec2f847bfe78fc6b5589149",
-     "execution": {},
-     "name": "fun",
-     "sdk": "card"
-    },
     {
      "build": {},
      "build_args": [
