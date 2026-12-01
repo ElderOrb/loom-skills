@@ -23,6 +23,10 @@ class EligibilityTests(unittest.TestCase):
         self.assertIn("serves image service", eligibility.ineligible("SenseNova-U1.6-MoT-R9700-loom",
                                                                      {"model.json", "llm_config.json"}, IMAGE))
 
+    def test_gguf_repos_are_not_loom_packages(self):
+        files = {"README.md", "granite-vision-5.0-4b-Q4_K_M.gguf", "mmproj-granite-vision-5.0-4b-F16.gguf"}
+        self.assertIn("not a Loom package", eligibility.ineligible("granite-vision-5.0-4b-GGUF", files))
+
     def test_excluded_repos_are_refused_with_the_reason(self):
         for slug in eligibility.excluded():
             self.assertIn("excluded", eligibility.ineligible(slug, {"model.json", "llm_config.json"}, LLM))
