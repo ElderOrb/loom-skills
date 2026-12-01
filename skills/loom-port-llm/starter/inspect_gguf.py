@@ -109,6 +109,8 @@ for _g in sorted(g for g in {h // max(cfg["kv_heads"], 1) for h in (layer_heads 
 # a mapping llama.cpp scales token rows only (llama-graph.cpp scale_tok_only): feature rows keep their scale 1 (gen_llm: VISION).
 if arch == "granite":
     import math
+    if A("rope.scaling.finetuned") is False:   # llama.cpp granite.cpp: finetuned false means no RoPE at all (NoPE)
+        raise SystemExit("STOP: granite.rope.scaling.finetuned is false (NoPE): the starter always applies RoPE")
     if A("embedding_scale"):
         cfg["embed_scale"] = float(A("embedding_scale"))
     if A("residual_scale"):
