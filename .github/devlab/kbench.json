@@ -361,6 +361,30 @@
       ],
       "device": "amdgpu://?completion_spin_ns=4294967295",
       "repeats": 3
+    },
+    {
+      "suite": "granite_vision",
+      "dir": "granite_vision",
+      "gen": "granite_vision/gen_tests.py",
+      "gen_variants": [
+        "base"
+      ],
+      "files": [
+        "bench.loom"
+      ],
+      "tests": [
+        "test_granite.loom",
+        "test_basic.loom",
+        "test_attn.loom",
+        "test_encoder.loom"
+      ],
+      "config": [],
+      "args": [
+        "--measure=dispatch_complete",
+        "--batch-size=2",
+        "--profile-final-batch=true"
+      ],
+      "repeats": 1
     }
   ]
 }
