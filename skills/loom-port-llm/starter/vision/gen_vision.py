@@ -1224,17 +1224,23 @@ def shuffle(E, m):
 }
 ''', NAME=name, E=E, M=m, MM=MM, EO=E * MM, MAXROWS=MAXROWS)
 
-def attention_seg_wmma(D, NH, S, scale, qseg, kseg, KB=32):
+def attention_seg_wmma(D, NH, S, scale, qseg, kseg, KB=32, OQ=0, OK=0, OV=0):
     """attention_seg_lds (non-causal block-diagonal attention, segments of qseg queries over kseg keys) on the WMMA pipe:
     a workgroup of 4 waves takes 64 queries of one segment and one head (16 per wave). Q (scaled, f16, head dims padded to
     DP = 16 * ceil(D / 16) with zeros) stays in 16x16 A fragments; per block of KB keys the workgroup stages K (f16, rows =
     keys) and V^T (f16, rows = head dims) in workgroup memory, each wave computes its 16 x KB scores with WMMA, lanes 0-15
     run the online softmax of one query row each (P in f16, the rescale factor broadcast through a 16 x 16 tile read back as
     a result fragment), and O += P V^T with WMMA. Same launch ABI as attention_seg_lds; qseg % 64 == 0, kseg % KB == 0.
-    granite4_vision SigLIP tiles (D 72, 16 heads, 576 x 576): 2.6 ms per layer on attention_seg_lds (5 tiles)."""
-    assert qseg % 64 == 0 and kseg % KB == 0 and KB % 16 == 0 and D % 8 == 0
+    granite4_vision SigLIP tiles (D 72, 16 heads, 576 x 576): 2.6 ms per layer on attention_seg_lds (5 tiles).
+    qseg = kseg = 0: full attention over all tokens (keys past the last token masked); OQ / OK / OV: column offsets of q, k
+    and v in rows S wide (a fused qkv buffer), as gen_vision.attention. The output is D * NH wide."""
+    full = qseg == 0
+    assert (full and kseg == 0) or (qseg % 64 == 0 and kseg % KB == 0), (qseg, kseg)
+    assert KB % 16 == 0 and D % 8 == 0
+    E = D * NH; assert max(OQ, OK, OV) + E <= S
     DP = -(-D // 16) * 16; ND = DP // 16; NK = KB // 16; QW = DP + 8; KW = KB + 8
-    name = f"v_attn_{D}x{NH}_s{S}_seg{qseg}x{kseg}_wmma{KB}"
+    name = f"v_attn_{D}x{NH}_s{S}_" + (f"{OQ}_{OK}_{OV}_" if (OQ, OK, OV) != (0, 0, 0) else "") + ("full" if full else f"seg{qseg}x{kseg}") + f"_wmma{KB}"
+    qseg, kseg = (qseg, kseg) if not full else (64, KB)   # placeholders for the template (unused in full mode)
     L = [T('''kernel.def export("$NAME") @$NAME(%tokens: index) {
   %c1 = index.constant 1 : index
   %c64 = index.constant 64 : index
@@ -1275,15 +1281,15 @@ def attention_seg_wmma(D, NH, S, scale, qseg, kseg, KB=32):
   %lane_row = index.rem %lane, %c16 : index
   %wave_row = index.mul %wave, %c16 : index
   %qbase = index.mul %blk, %c64 : index
-  %seg = index.div %qbase, %cqs : index
-  %kbeg = index.mul %seg, %cks : index
-  %qs_m1 = index.constant $QSEGM1 : index
-  %nseg0 = index.add %tokens, %qs_m1 : index
-  %nseg = index.div %nseg0, %cqs : index
-  %kvn0 = index.mul %nseg, %cks : index
-  %kvn = index.assume %kvn0 [range(%kvn0, 1, $KVMAX)] : index
+$KEYS
   %tlast = index.sub %tokens, %c1 : index
   %hcol = index.mul %h, %cD : index
+  %oq = index.constant $OQ : index
+  %ok = index.constant $OK : index
+  %ovo = index.constant $OV : index
+  %qcol = index.add %hcol, %oq : index
+  %kcol = index.add %hcol, %ok : index
+  %vcol = index.add %hcol, %ovo : index
   %qv = buffer.view %q[%zero] : buffer -> view<[%tokens]x$Sxf32>
   %kv = buffer.view %k[%zero] : buffer -> view<[%kvn]x$Sxf32>
   %vv = buffer.view %v[%zero] : buffer -> view<[%kvn]x$Sxf32>
@@ -1316,13 +1322,27 @@ def attention_seg_wmma(D, NH, S, scale, qseg, kseg, KB=32):
   %z8 = vector.splatf 0.0 : vector<8xf32>
   %z8h = vector.splatf 0.0 : vector<8xf16>''', NAME=name, NH=NH, NHM1=NH - 1, MAXROWS=MAXROWS, D=D, DP=DP, QSEG=qseg, QSEGM1=qseg - 1,
              KSEG=kseg, KB=KB, SCALE=repr(float(scale)), KVMAX=MAXROWS * 8, S=S, QW=QW, KW=KW, QSB=64 * QW * 2, KSB=KB * QW * 2,
-             VSB=DP * KW * 2, SSB=64 * KB * 4, PSB=64 * KW * 2)]
+             VSB=DP * KW * 2, SSB=64 * KB * 4, PSB=64 * KW * 2, OQ=OQ, OK=OK, OV=OV,
+             KEYS=('''  %kbeg = index.constant 0 : index
+  %kvn = index.add %tokens, %c0 : index
+  %kb_m1 = index.constant $KBM1 : index
+  %kend0 = index.add %tokens, %kb_m1 : index
+  %kend1 = index.div %kend0, %ckb : index
+  %kend = index.mul %kend1, %ckb : index
+  %kvn32 = index.cast %tokens : index to i32'''.replace("$KBM1", str(KB - 1)) if full else T('''  %seg = index.div %qbase, %cqs : index
+  %kbeg = index.mul %seg, %cks : index
+  %qs_m1 = index.constant $QSEGM1 : index
+  %nseg0 = index.add %tokens, %qs_m1 : index
+  %nseg = index.div %nseg0, %cqs : index
+  %kvn0 = index.mul %nseg, %cks : index
+  %kvn = index.assume %kvn0 [range(%kvn0, 1, $KVMAX)] : index
+  %kend = index.add %cks, %c0 : index''', QSEGM1=qseg - 1, KVMAX=MAXROWS * 8)))]
     # Q staging: the row's DP/8 chunks split between the two threads of the row
     for g in range(DP // 8):
         own = g % 2
         c = 8 * g
         load = (f'''    %qc{g} = index.constant {c} : index
-    %qca{g} = index.add %hcol, %qc{g} : index
+    %qca{g} = index.add %qcol, %qc{g} : index
     %qcb{g} = index.assume %qca{g} [range(%qca{g}, 0, {S - 8})] : index
     %qx{g} = vector.load %qv[%qr, %qcb{g}] : view<[%tokens]x{S}xf32> -> vector<8xf32>
     %qy{g} = vector.mulf %qx{g}, %scv : vector<8xf32>
@@ -1345,7 +1365,7 @@ def attention_seg_wmma(D, NH, S, scale, qseg, kseg, KB=32):
   %soft = index.cmp ult, %lane, %c16 : index''')
     oacc = [f"%o{d}" for d in range(ND)]
     otypes = ", ".join(["vector<8xf32>"] * ND)
-    L.append(f'''  %m_f, %l_f, {", ".join(a + "_f" for a in oacc)} = scf.for %kc = [%c0 to %cks step %ckb](%m_c = %neg_big : f32, %l_c = %zf : f32, {", ".join(a + "_c = %init : vector<8xf32>" for a in oacc)}) -> (f32, f32, {otypes}) {{
+    L.append(f'''  %m_f, %l_f, {", ".join(a + "_f" for a in oacc)} = scf.for %kc = [%c0 to %kend step %ckb](%m_c = %neg_big : f32, %l_c = %zf : f32, {", ".join(a + "_c = %init : vector<8xf32>" for a in oacc)}) -> (f32, f32, {otypes}) {{
     // stage K (rows = keys, DP wide) and V^T (rows = head dims, KB wide): thread t takes key t % KB, 8-wide chunks
     %kr0 = index.add %kbeg, %kc : index''')
     nchunk = DP // 8; per = KB * nchunk
@@ -1358,14 +1378,20 @@ def attention_seg_wmma(D, NH, S, scale, qseg, kseg, KB=32):
       %col0 = index.mul %chunk, %c8 : index
       %col = index.assume %col0 [range(%col0, 0, {DP - 8})] : index
       %sr1 = index.add %kr0, %bkey : index
-      %sr = index.assume %sr1 [lt(%sr1, %kvn)] : index
-      %inside = index.cmp ult, %col, %cD : index
+      %klive = index.cmp ult, %sr1, %kvn : index
+      %kvl = index.sub %kvn, %c1 : index
+      %src = index.min %sr1, %kvl : index
+      %sr = index.assume %src [lt(%src, %kvn)] : index
+      %cin = index.cmp ult, %col, %cD : index
+      %inside = scalar.andi %cin, %klive : i1
       %kx, %vx = scf.if %inside -> (vector<8xf32>, vector<8xf32>) {{
         %bc = index.assume %col [range(%col, 0, {D - 8})] : index
-        %sc0 = index.add %hcol, %bc : index
+        %sc0 = index.add %kcol, %bc : index
         %scl = index.assume %sc0 [range(%sc0, 0, {S - 8})] : index
+        %sv0 = index.add %vcol, %bc : index
+        %svl = index.assume %sv0 [range(%sv0, 0, {S - 8})] : index
         %kx0 = vector.load %kv[%sr, %scl] : view<[%kvn]x{S}xf32> -> vector<8xf32>
-        %vx0 = vector.load %vv[%sr, %scl] : view<[%kvn]x{S}xf32> -> vector<8xf32>
+        %vx0 = vector.load %vv[%sr, %svl] : view<[%kvn]x{S}xf32> -> vector<8xf32>
         scf.yield %kx0, %vx0 : vector<8xf32>, vector<8xf32>
       }} else {{
         scf.yield %z8, %z8 : vector<8xf32>, vector<8xf32>
@@ -1395,10 +1421,19 @@ def attention_seg_wmma(D, NH, S, scale, qseg, kseg, KB=32):
     L.append("    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)")
     # online softmax: lane r < 16 owns query row wave_row + r
     nv = KB // 8
+    if full:
+        L.append('''    %one_i32 = scalar.constant 1 : i32
+    %kvn_v = vector.splat %kvn32 : vector<8xi32>
+    %neg_v = vector.splat %neg_big : vector<8xf32>''')
     L.append(f'''    %m_n, %l_n = scf.if %soft -> (f32, f32) {{''')
     for j in range(nv):
         L.append(f'''      %sj{j}c = index.constant {8 * j} : index
-      %sv{j} = vector.load %s_view[%srow, %sj{j}c] : view<64x{KB}xf32> -> vector<8xf32>
+      %sv{j}r = vector.load %s_view[%srow, %sj{j}c] : view<64x{KB}xf32> -> vector<8xf32>''' + (f'''
+      %kp{j}a = index.add %kc, %sj{j}c : index
+      %kp{j} = index.cast %kp{j}a : index to i32
+      %kio{j} = vector.iota %kp{j} step %one_i32 : vector<8xi32>
+      %kok{j} = vector.cmpi slt, %kio{j}, %kvn_v : vector<8xi32> -> vector<8xi1>
+      %sv{j} = vector.select %kok{j}, %sv{j}r, %neg_v : vector<8xf32>''' if full else f"\n      %sv{j} = vector.addf %sv{j}r, %z8 : vector<8xf32>") + f'''
       %mx{j} = vector.reduce<maxnumf> %sv{j}, %neg_big : vector<8xf32>, f32''')
     mprev = "%m_c"
     for j in range(nv):
@@ -1450,7 +1485,7 @@ def attention_seg_wmma(D, NH, S, scale, qseg, kseg, KB=32):
   }}
   kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
   %invf = vector.fragment.load<result> %a_view[%wave_row, %c0] shape [%c16, %c16] : view<64x16xf32> -> vector<8xf32>
-  %ov = buffer.view %o[%zero] : buffer -> view<[%tokens]x{S}xf32>
+  %ov = buffer.view %o[%zero] : buffer -> view<[%tokens]x{E}xf32>
   %orow_l = index.div %lane, %c2 : index
   %ohalf = index.rem %lane, %c2 : index
   %ocol = index.mul %ohalf, %c8 : index
@@ -1470,8 +1505,8 @@ def attention_seg_wmma(D, NH, S, scale, qseg, kseg, KB=32):
     %ox{d} = vector.load %a_view[%orow_w, %ocol] : view<64x16xf32> -> vector<8xf32>
     %obr{d} = index.assume %orow_g [lt(%orow_g, %tokens)] : index
     %ogc{d}a = index.add %hcol, %oc{d} : index
-    %ogc{d} = index.assume %ogc{d}a [range(%ogc{d}a, 0, {S - 8})] : index
-    vector.store %ox{d}, %ov[%obr{d}, %ogc{d}] : vector<8xf32>, view<[%tokens]x{S}xf32>
+    %ogc{d} = index.assume %ogc{d}a [range(%ogc{d}a, 0, {E - 8})] : index
+    vector.store %ox{d}, %ov[%obr{d}, %ogc{d}] : vector<8xf32>, view<[%tokens]x{E}xf32>
   }}''')
     L.append("  kernel.return\n}\n")
     src = "\n".join(l for l in L if l)

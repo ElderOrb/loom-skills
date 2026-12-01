@@ -18,8 +18,21 @@ What happens (all generated, nothing per model):
   `vision` parameter scope (the mmproj) and `components.image` in `model.json`. Text-only builds are
   byte-identical to builds without this code.
 - Odd encoder geometry is generated, not hand-fixed: attention reads head rows in 32-wide chunks, or 8-wide when
-  the head size is not a multiple of 32 (the Qwen3.8-27B projector: 16 heads x 72), and a linear the WMMA GEMM
-  cannot tile (K or N not a multiple of 64: that projector's 1152 x 4304 FFN) takes `gen_vision.gemm_any`.
+  the head size is not a multiple of 32 (the Qwen3.8-27B projector: 16 heads x 72). A linear the 64-aligned WMMA
+  GEMM cannot tile takes `gen_vision.gemm_edge` when K is a multiple of 16 (the same 64x64 WMMA tile with a zero-staged
+  K tail, clamped weight rows past N and a masked last column tile: the 1152 x 4304 SigLIP FFN of Qwen3.5/3.6/3.8,
+  Ornith, Sage and Granite Vision, Qwen2.5-VL's FFN up), else the scalar `gemm_any` (Qwen2.5-VL's K = 3420 down).
+- Encoder speed levers (each has a switch, `=0` restores the old kernel; DevLab Strix Halo, granite4_vision 640x480 =
+  5 tiles x 576 patches): `gemm_edge` (VISION_GEMM_EDGE) FFN 6.6 + 16-22 ms -> 1.4 + 1.8 ms per layer; the patch
+  embedding as im2col + WMMA GEMM when 3 P^2 % 64 == 0 and the weight is single (VISION_PATCH_GEMM) 64 -> 0.22 ms;
+  one row scale per input shared by its q / k / v projections (VISION_SCALE_REUSE); granite4_vision's 576-patch tile
+  attention on WMMA (`attention_seg_wmma`, VISION_ATTN_WMMA) 3.1 -> 1.2 ms per layer. Whole Granite encoder
+  1.06-1.5 s -> 0.20 s (kbench 46565556630); image TTFT, same runner, shapes / chart / photo: 1248 / 1907 / 1932 ms
+  -> 488 / 653 / 648 ms before the WMMA attention, llama.cpp ROCm b1393 654 / 955 / 963 ms (run 46564220298).
+  Same switches on other families' cards (run 46564075674): Qwen3.5-9B image TTFT -19 / -17 / -8 %, Qwen2.5-VL-7B
+  -18 / -18 / -15 %, gemma4v tie (its patch embedding is a small share). Open: the generic full-image attention
+  (`gen_vision.attention`, scalar) still dominates large images on qwen3vl / gemma4v (Qwen3.5-9B photo 10.8 s,
+  gemma-4-E4B photo 8.1 s TTFT): `attention_seg_wmma` extended to one runtime-sized segment is the next lever there.
 - Speculative decoding stays on for image models: `spec_check.py` adds image questions when `/v1/models` lists
   image input (M-RoPE positions flow through the verify and draft stages), so port.sh and the `spec` gate check it.
 - Stage 5 runs `vision/tests/run_tests.sh`: every encoder kernel vs NumPy, then the whole encoder on the

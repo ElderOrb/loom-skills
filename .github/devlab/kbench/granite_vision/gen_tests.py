@@ -45,7 +45,9 @@ T, M, E, FF = 5 * 576, 5 * 144, 1152, 4304
 def fill(shape, ty="f32"):
     return f"tensor<{'x'.join(map(str, shape))}x{ty}>"
 parts = [("attn_tile", G.attention(72, 16, E, 0, 0, 0, 72 ** -0.5, qseg=576, kseg=576), T, [("T", None), ("gw", None), ((T, E), "f32"), ((T, E), "f32"), ((T, E), "f32"), ((T, E), "f32")]),
-         ("attn_tile_wmma", G.attention_seg_wmma(72, 16, E, 72 ** -0.5, 576, 576), T, [("T", None), ("gw", None), ((T, E), "f32"), ((T, E), "f32"), ((T, E), "f32"), ((T, E), "f32")]),
+         ("attn_full_q3072", G.attention(72, 16, 3 * E, 0, E, 2 * E, 72 ** -0.5), 3072, [("R", 3072), ("gw", None), ((3072, 3 * E), "f32"), ((3072, 3 * E), "f32"), ((3072, 3 * E), "f32"), ((3072, E), "f32")]),
+         ("attn_full_q3072_wmma", G.attention_seg_wmma(72, 16, 3 * E, 72 ** -0.5, 0, 0, OK=E, OV=2 * E), 3072, [("R", 3072), ("gw", None), ((3072, 3 * E), "f32"), ((3072, 3 * E), "f32"), ((3072, 3 * E), "f32"), ((3072, E), "f32")]),
+         ("attn_tile_wmma",G.attention_seg_wmma(72, 16, E, 72 ** -0.5, 576, 576), T, [("T", None), ("gw", None), ((T, E), "f32"), ((T, E), "f32"), ((T, E), "f32"), ((T, E), "f32")]),
          ("attn_tile_lds", G.attention_seg_lds(72, 16, E, 72 ** -0.5, 576, 576), T, [("T", None), ("gw", None), ((T, E), "f32"), ((T, E), "f32"), ((T, E), "f32"), ((T, E), "f32")]),
          ("attn_cross", G.attention(64, 18, E, 0, 0, 0, 0.125, qseg=16, kseg=64), M, [("M", None), ("gw", None), ((M, E), "f32"), ((T, E), "f32"), ((T, E), "f32"), ((M, E), "f32")]),
          ("gemm_qkv", G.gemm("f16", E, E), T, [("T", None), ("K", E), ("N", E), ((T, E), "f16"), ((T, 2), "f32"), ((E * E * 2,), "i8"), ((T, E), "f32")]),
