@@ -268,20 +268,41 @@ fetch_card() {   # fetch_card REF -> sets CARD_DIR, CARD_BASE, CARD_REV: the car
   if [ "$rv" = main ] || [ "$(cat "$CARD_DIR/.fetched" 2>/dev/null)" != "$rv" ]; then
     step "fetch $r"; rm -rf "$CARD_DIR"
     # a card with several presets (the R9700's `<first>-r9700`) needs one named: install the first (the default), then add the others' blocks
-    # to the installed model.json (same variant and programs, so they only name other execution settings): both can then be served
+    # to the installed model.json: same variant and programs (other execution settings), or another program set of the same variant
+    # (TML varloop's p1..p5), whose files are fetched from the same commit: every preset can then be served, and the package is whole
     curl -fsSL --retry 3 "$bs/model.json" -o "$out/model_card.json" || { echo "FAIL: no model.json in $r"; exit 1; }
     pf=$(python3 -c "import json,sys; p=list(json.load(open(sys.argv[1]))['presets']); print('--preset=' + p[0] if len(p) > 1 else '')" "$out/model_card.json")
     # LOCAL_HF_CACHE=1 (a dev machine, not a runner): the weights come from (and stay shared with) the user's own HF cache,
     # never a second download or copy of a multi-GB GGUF
     if [ "${LOCAL_HF_CACHE:-0}" = 1 ]; then hfh=${HF_HOME:-$HOME/.cache/huggingface}; mat=share; else hfh=$WORK/hf-home; mat=copy; fi
     HF_HOME="$hfh" HF_HUB_CACHE="$hfh/hub" "$root/.venv/bin/loom-fetch" "$bs/model.json" $pf --no-input --materialize=$mat --cache "$WORK/fetch-cache" --output="$CARD_DIR" > "$out/fetch.log" 2>&1 || { tail "$out/fetch.log"; echo "FAIL: loom-fetch $r"; exit 1; }
-    [ -z "$pf" ] || python3 - "$out/model_card.json" "$CARD_DIR/model.json" <<'EOF' || exit 1
-import json, sys
+    [ -z "$pf" ] || python3 - "$out/model_card.json" "$CARD_DIR/model.json" "$bs" "$CARD_DIR" <<'EOF' || { echo "FAIL: the card's other presets could not be installed"; exit 1; }
+import json, os, sys, urllib.request
 src, dst = json.load(open(sys.argv[1])), json.load(open(sys.argv[2]))
+base, root = sys.argv[3], sys.argv[4]
+token = os.environ.get("HF_TOKEN")
+
+def files(programs):   # a program set's files: inputs, their data and libraries (a path, or {"path": ...})
+    for e in programs.get("inputs", []) + programs.get("libraries", []):
+        yield e if isinstance(e, str) else e["path"]
+        for d in ([] if isinstance(e, str) else e.get("data", [])):
+            yield d if isinstance(d, str) else d["path"]
+
 for n, p in src["presets"].items():
-    if n not in dst["presets"]:
-        assert p["variant"] in dst["variants"] and p["programs"] in dst["programs"], f"preset {n} needs another variant or program set"
-        dst["presets"][n] = p
+    if n in dst["presets"]:
+        continue
+    assert p["variant"] in dst["variants"], f"preset {n} needs another variant"
+    if p["programs"] not in dst["programs"]:
+        for f in files(src["programs"][p["programs"]]):
+            path = os.path.join(root, f)
+            if not os.path.exists(path):
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                request = urllib.request.Request(f"{base}/{f}", headers={"Authorization": f"Bearer {token}"} if token else {})
+                with urllib.request.urlopen(request, timeout=120) as r, open(path + ".part", "wb") as w:
+                    w.write(r.read())
+                os.replace(path + ".part", path)
+        dst["programs"][p["programs"]] = src["programs"][p["programs"]]
+    dst["presets"][n] = p
 json.dump(dst, open(sys.argv[2], "w"), indent=1)
 print("presets:", list(dst["presets"]))
 EOF

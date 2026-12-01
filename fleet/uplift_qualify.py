@@ -483,10 +483,14 @@ def compare(request, out):
 
 
 def stage_package(local, out, baseline_model, baseline_lock, candidate_install, request):
-    model = sdk_package.carry_over(baseline_model, load(local / "model.json"))
+    carried = request.get("candidate_source") == "carried"
+    if carried:
+        # The published model.json (the fetched one names the old revision as its document origin), with the presets as measured.
+        model = {**baseline_model, "presets": {**baseline_model["presets"], **load(local / "model.json")["presets"]}}
+    else:
+        model = sdk_package.carry_over(baseline_model, load(local / "model.json"))
     cfg = portable_config(load(local / "llm_config.json"))
     generator = cfg["generator"]
-    carried = request.get("candidate_source") == "carried"
     if carried:
         # The published programs, migrated by the dispatched commit: the generator stamp stays the programs' own.
         generator["sdk_migration"] = {"skills_commit": request["generator_revision"], "from_sdk": request["baseline_sdk"],
@@ -706,8 +710,10 @@ def measurement_stop(path):
     lines = [line.strip() for line in (path.read_text(encoding="utf-8", errors="replace").splitlines()
                                        if path and path.is_file() else []) if line.strip()]
     fails = [i for i, line in enumerate(lines) if line.startswith("FAIL")]
-    if not fails:
-        return "DevLab stopped before it recorded results. See the device job's measurement step."
+    if not fails:   # a step that stopped without its FAIL line: the last exception it raised
+        errors = [line for line in lines if re.match(r"\w+(Error|Exception)\b.*:", line)]
+        return (f"DevLab measurement stopped: {errors[-1]}"[:4096] if errors
+                else "DevLab stopped before it recorded results. See the device job's measurement step.")
     i = fails[-1]
     cause = f" {lines[i - 1]}" if i and not lines[i - 1].startswith(("==", "FAIL")) else ""
     return f"DevLab measurement stopped: {lines[i].removeprefix('FAIL: ')}.{cause}"[:4096]

@@ -505,6 +505,9 @@ class CarriedCandidateTests(unittest.TestCase):
             self.assertEqual(uplift.measurement_stop(log),
                              "DevLab measurement stopped: build staging. --draft dflash needs the drafter GGUF")
             self.assertIn("stopped before", uplift.measurement_stop(Path(folder) / "absent.log"))
+            log.write_text("Traceback (most recent call last):\nAssertionError: preset chat-p1 needs another variant\n")
+            self.assertEqual(uplift.measurement_stop(log),
+                             "DevLab measurement stopped: AssertionError: preset chat-p1 needs another variant")
 
 
 if __name__ == "__main__":
