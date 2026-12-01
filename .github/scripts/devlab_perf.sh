@@ -974,7 +974,7 @@ print('gufo', k, [x.get(k) for x in r if x.get(k)], 'median', round(st.median(v)
       # A package whose presets select different program sets (model.json "programs": e.g. chat-r9700 -> program/rdna4/):
       # the cases test the llm.loom of the preset this runner serves (a fixture package whose program/ is that set's directory)
       kpkg=$D/$p1/pkg; kcfg=$D/$p1/cfg.json
-      klib=$("$T" -c "import json, sys, pathlib; m = json.load(open(sys.argv[1])); p = m['presets'][sys.argv[2] or next(iter(m['presets']))]; prov = p.get('programs'); libs = ((m.get('programs') or {}).get(prov) or {}).get('libraries') or [] if isinstance(prov, str) else []; print(next((l for l in libs if pathlib.Path(l).name == 'llm.loom'), ''))" "$kpkg/model.json" "$(pkg_preset "$kpkg/model.json")") || klib=""
+      klib=$("$T" -c "import json, sys, pathlib; m = json.load(open(sys.argv[1])); p = m['presets'][sys.argv[2] or next(iter(m['presets']))]; prov = p.get('programs'); libs = ((m.get('programs') or {}).get(prov) or {}).get('libraries') or [] if isinstance(prov, str) else []; libs = [l['path'] if isinstance(l, dict) else l for l in libs]; print(next((l for l in libs if pathlib.Path(l).name == 'llm.loom'), ''))" "$kpkg/model.json" "$(pkg_preset "$kpkg/model.json")") || klib=""
       if [ -n "$klib" ] && [ "$klib" != program/llm.loom ] && [ -f "$kpkg/$klib" ]; then
         kfx=$D/$p1/kt-fixture; rm -rf "$kfx"; mkdir -p "$kfx/pkg"; cp "$kcfg" "$kfx/cfg.json"
         for f in "$kpkg"/*; do b=$(basename "$f"); if [ "$b" = program ]; then ln -s "$kpkg/$(dirname "$klib")" "$kfx/pkg/program"; else ln -s "$f" "$kfx/pkg/$b"; fi; done
