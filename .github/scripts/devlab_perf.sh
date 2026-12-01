@@ -158,6 +158,7 @@ lvkv=$(q "v=j.get('llama_kv_vulkan'); assert v is None or (type(v) is int and v 
 # "repeat_rows": 3 on a job (a fast model, published decode > 100 tok/s: methodology rule 5): every perf.py run measures decode_2k,
 # decode_32k and prefill_8k that many times (perf.py --repeat-rows); a session's value is the median of its samples
 rrows=$(q "print(j.get('repeat_rows') or e.get('repeat_rows') or 1)")
+declare -A pseeds=()   # uplift: perf sessions per variant and mode (paired prompt seeds)
 RUNNER=$(q "print(j.get('runner') or e.get('runner') or 'strix')")
 # "env": {"NAME": "value"} on the experiment or a job: exported for every step (gates.sh switches; the job's wins)
 eval "$(q "import shlex; print('\n'.join(f'export {k}={shlex.quote(str(v))}' for k, v in {**(e.get('env') or {}), **(j.get('env') or {})}.items()))")"
@@ -780,7 +781,14 @@ while [ "$qi" -lt "${#queue[@]}" ]; do
       serve_alone "$p1" || { res[$s]=ERROR; continue; }
       step "perf $p1 x $p2 ${p3:-} (thinking $TH)"
       for i in $(seq 1 "$p2"); do
-        (cd "$out" && "$T" "$B/perf.py" "$url" "$p1" --model "$cardid" --no-campaign --thinking "$TH" --repeat-rows "$rrows" --log "perf_$p1.jsonl" $([ "${p3:-}" = ctx ] && echo --decode-ctx 16000,124000 || echo ${p3:+--long}) | tail -1)
+        # An uplift pairs sessions: the k-th session of every variant decodes the same prompts (perf.py --seed), so
+        # drafting acceptance compares one text on both SDKs instead of the spread of fresh nonces.
+        seedargs=()
+        if [ "$uplift" = 1 ]; then
+          skey="${p1}:${p3:-short}"; pseeds[$skey]=$(( ${pseeds[$skey]:-0} + 1 ))
+          seedargs=(--seed "uplift-${p3:-short}-${pseeds[$skey]}-$i")   # 128-token 32k decode: the card's llama.cpp rows use the same workload
+        fi
+        (cd "$out" && "$T" "$B/perf.py" "$url" "$p1" --model "$cardid" --no-campaign --thinking "$TH" --repeat-rows "$rrows" --log "perf_$p1.jsonl" "${seedargs[@]}" $([ "${p3:-}" = ctx ] && echo --decode-ctx 16000,124000 || echo ${p3:+--long}) | tail -1)
       done
       echo "{\"session_end\": \"$p1\"}" >> "$out/perf_$p1.jsonl"   # one serve session ends (strix_ab_compare.py: per-session medians)
       "$T" "$here/.github/scripts/ab_decode.py" "$url" "$cardid" --rounds 2 --think "$TH" --log "$out/tps_$p1.jsonl" | grep SUMMARY

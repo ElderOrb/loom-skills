@@ -131,7 +131,7 @@ def build_table(a):
             verdict = "does not fit"
         else:
             verdict = "fits (native ctx)" if need <= POOL else "fits (reduced ctx)"
-        row = {"slug": slug, "w": fixed, "kv": kv, "kv32": kvpp * 32768, "kvpp": kvpp, "ctx": ctx, "mem": models[slug].get("memory_bytes") or o.get("mem"),
+        row = {"slug": slug, "w": fixed, "kv": kv, "kv32": kvpp * 32768, "kvpp": kvpp, "ctx": ctx, "mem": models.get(slug, {}).get("memory_bytes") or o.get("mem"),
                "need": float(need), "verdict": verdict, "n_exp": o.get("n_exp", 0), **({"ctx_cap": o["ctx_cap"]} if o.get("ctx_cap") and "context_cap" not in rule else {}),
                **({XKEY: rx} if rx and not any(k in rule for k in card_lib.EXEC_KEYS) else {})}
         rows.append(row)

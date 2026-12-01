@@ -347,6 +347,18 @@
   "n_exp": 0
  },
  {
+  "slug": "jdopensource-JoyAI-LLM-Flash-loom",
+  "w": 31169712544,
+  "kv": 6039797760,
+  "kv32": 1509949440,
+  "kvpp": 46080,
+  "ctx": 131072,
+  "mem": 47000000000,
+  "need": 39209510304.0,
+  "verdict": "fits (reduced ctx)",
+  "n_exp": 0
+ },
+ {
   "slug": "lmstudio-community-Ornith-1.0-35B-loom",
   "w": 24795264091,
   "kv": 5368709120,

@@ -39,6 +39,11 @@ DIGEST = re.compile(r"[0-9a-f]{64}\Z")
 REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
 SDK = re.compile(r"(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\Z")
 THRESHOLD = 10
+# Drafting acceptance regresses only when it also falls by this many points: a relative threshold alone
+# flagged 0.007 -> 0.005 on a model whose drafter barely predicts anything (SDK 0.3.0 uplift, Laguna-XS-2.1).
+# A smaller drop (e.g. 0.25 -> 0.222) passes this row; decode throughput, gated separately, is the backstop. The spec
+# gate's own acceptance has no throughput row behind it and keeps the plain relative threshold.
+ACCEPTANCE_FLOOR = Decimal("0.03")
 JOB = "sdk-uplift"
 DEVICES = ("strix-halo", "radeon-r9700")
 CARD_FILES = {"README.md", "info.json", "REPORT.md", ".gitattributes", "uplift.json"}
@@ -117,10 +122,62 @@ def preset_name(model, device):
     return alternate if alternate in model["presets"] else default
 
 
-def job_document(request, model, cfg, info, lock, bundle_run=None):
+BASELINE_VARIANTS = {"fun", "funnd"}
+
+
+def out_of_scope(info, slug, device, root=ROOT):
+    """The owner's reason a GPU is not a target of this model: fleet/gpu_scope.json (a string: out of scope; false: back in
+    scope, which overrides a published not_a_target), else the card's not_a_target state."""
+    path = root / "fleet/gpu_scope.json"
+    entry = (load(path)["models"].get(slug) or {}).get(device) if path.exists() else None
+    if entry is False:
+        return None
+    if entry:
+        return entry
+    dev = (info.get("devices") or {}).get(device) or {}
+    if dev.get("state") == "not_a_target":
+        return dev.get("reason") or "Not a target GPU of this model."
+    return None
+
+
+def device_mode(info, slug, device, root=ROOT):
+    """How a GPU takes part in the uplift: ("uplift", None) when the baseline card has results on it (A/B against
+    them), ("new", None) when it has none but the model fits (qualify the candidate alone and add the GPU to the
+    card), ("skip", required_bytes) when the model does not fit (not a failure: the card keeps saying so)."""
+    reason = out_of_scope(info, slug, device, root)
+    if card_lib.has_results((info.get("devices") or {}).get(device)):
+        if reason:   # skipping would replace measured results with not_a_target for good
+            raise ValueError(f"{slug}: fleet/gpu_scope.json takes {device} out of scope, but the card has results there; "
+                             "remove the entry, or retire the GPU on the card deliberately")
+        return "uplift", None
+    if reason:
+        return "out_of_scope", reason
+    dev = (info.get("devices") or {}).get(device) or {}
+    if dev.get("state") == "unsupported" and type(dev.get("required_bytes")) is int and card_lib.GPUS[device]["memory_bytes"] is None:
+        return "skip", dev["required_bytes"]   # the card already says it does not fit (no fit table to re-check)
+    if card_lib.GPUS[device]["memory_bytes"] is None:
+        return "new", None   # unified memory (Strix Halo): no pool to outgrow
+    table = root / card_lib.registry.fit_table(device)
+    row = card_lib.fit_rows(table, device, root).get(slug)
+    if row is None:
+        raise ValueError(f"{slug} has no row in {table.relative_to(root)}: run "
+                         f".github/scripts/fit.py --device {device} {slug} to size it")
+    if row["verdict"] == "does not fit":
+        return "skip", int(row["need"])
+    return "new", None
+
+
+def serving_memory(info, facts_memory, gpu):
+    """loom-serve --memory_bytes for GPU: its own or the package's budget, else the GPU's pool. Another GPU's budget is
+    never borrowed: it was sized for that GPU's preset (an R9700 budget holds the reduced-context preset only)."""
+    return card_lib.gpu_memory(info, facts_memory, gpu) or card_lib.GPUS[gpu]["memory_bytes"]
+
+
+def job_document(request, model, cfg, info, lock, bundle_run=None, shared_presets=None):
     gpu = request["device"]
     org, slug = request["baseline_repo"].split("/")
     revision = request["baseline_revision"]
+    new_gpu = request.get("mode") == "new"
     view = card_lib.gpu_view(info, gpu)
     metrics = card_lib.card_metrics(view)
     decode = metrics.get("decode", ({}, {}))[0].get("loom")
@@ -139,7 +196,7 @@ def job_document(request, model, cfg, info, lock, bundle_run=None):
     extra = {}
     if not any(entry["repo"].endswith(f"/{slug}") for entry in nightly):
         manifest = load(ROOT / "fleet/manifest.json")["models"].get(slug, {})
-        mem = card_lib.gpu_memory(info, facts["memory_bytes"], gpu) or card_lib.GPUS[gpu]["memory_bytes"]
+        mem = serving_memory(info, facts["memory_bytes"], gpu)
         if type(mem) is not int or mem < 1:
             raise ValueError(f"{slug}: the pinned card does not record its serving memory on {gpu}")
         extra[slug] = {"memory_bytes": mem, "kit": manifest.get("kit")}
@@ -155,6 +212,24 @@ def job_document(request, model, cfg, info, lock, bundle_run=None):
     # Preserve the package's actual published execution on this runner. The migration
     # removes only legacy pool_capacity when the rebuild uses the new execution ABI.
     presets = {name: p["execution"] for name, p in model["presets"].items()}
+    suffix = card_lib.registry.device(gpu).get("preset_suffix")
+    alternate = f"{next(iter(presets))}{suffix}" if suffix else None
+    if new_gpu and alternate and alternate not in presets:
+        # A GPU with its own memory pool serves the package from a device preset: the default preset's execution
+        # with the fit table's settings and served context (what device_jobs.py measures and make_info.py publishes).
+        row = card_lib.fit_rows(ROOT / card_lib.registry.fit_table(gpu), gpu, ROOT)[slug]
+        served = job.get("served_context")
+        override = card_lib.gpu_preset_execution(row, served, gpu) or ({"context_capacity": served} if served else {})
+        execution = {**next(iter(presets.values())), **override}
+        if execution != next(iter(presets.values())):   # at native context with no device settings: the default serves it
+            presets[alternate] = execution
+            model = {**model, "presets": {**model["presets"], alternate: {**next(iter(model["presets"].values())),
+                                                                           "execution": execution}}}
+    # The budget a pool GPU is served (and published) with: the job's device budget, not build.py's native-context need.
+    request["served_memory_bytes"] = next((v for k, v in job.items() if k.startswith("memory_bytes_")), None)
+    # A device preset another GPU of this uplift adds (a newly covered R9700): every GPU builds the same package.
+    for name, execution in (shared_presets or {}).items():
+        presets.setdefault(name, execution)
     request["preset"] = preset_name(model, gpu)
     request["baseline_execution"] = presets[request["preset"]]
     context = request["baseline_execution"]["context_capacity"]
@@ -162,7 +237,7 @@ def job_document(request, model, cfg, info, lock, bundle_run=None):
         metrics.get(key, ({}, {}))[0].get("loom") is not None or
         card_lib.metric_applies(key, facts.get("kind", "llm"), facts["features"], view, context)
     )]
-    request["expected_acceptance"] = [
+    request["expected_acceptance"] = [] if new_gpu else [
         key for key, (measurement, _) in metrics.items() if measurement.get("acceptance") is not None
     ]
     request["expected_spec_acceptance"] = metrics.get("spec_acceptance", ({}, None))[0].get("loom") is not None
@@ -170,7 +245,7 @@ def job_document(request, model, cfg, info, lock, bundle_run=None):
         key for key in ("vision", "spec", "agent", "agent_think_off")
         if card_lib.gate_applies(key, facts.get("kind", "llm"), facts["features"])
     })
-    request["historical_passing_gates"] = sorted(previous)
+    request["historical_passing_gates"] = [] if new_gpu else sorted(previous)
     for variant in job["variants"]:
         nodraft = variant["name"].endswith("nd")
         variant.pop("cap_pool", None)
@@ -187,8 +262,12 @@ def job_document(request, model, cfg, info, lock, bundle_run=None):
         job["steps"] += ["overcapacity:fun", "overcapacity:staging"]
     if test_logits:
         job["steps"] += ["logits:fun", "logits:staging"]
-    request["metric_sessions"] = sum(step == "perf:fun:1" for step in job["steps"])
-    request["streams4_sessions"] = sum(step == "c4:funnd" for step in job["steps"])
+    request["metric_sessions"] = sum(step == "perf:staging:1" for step in job["steps"])
+    request["streams4_sessions"] = sum(step == "c4:stagingnd" for step in job["steps"])
+    if new_gpu:
+        # No baseline on this GPU: measure the candidate alone (its own variants and steps).
+        job["variants"] = [v for v in job["variants"] if v["name"] not in BASELINE_VARIANTS]
+        job["steps"] = [step for step in job["steps"] if not set(step.split(":")[1:2]) & BASELINE_VARIANTS]
     return document
 
 
@@ -206,14 +285,17 @@ def gate_row(old, new):
     return {"old": old, "new": new, "status": status}
 
 
-def metric_row(old, new, *, acceptance=False, required=True):
+def metric_row(old, new, *, acceptance=False, required=True, baseline=True, floor=True):
     valid = lambda value: type(value) in (int, float) and math.isfinite(value) and (
         0 <= value <= 1 if acceptance else value > 0
     )
     old = old if valid(old) else None
     new = new if valid(new) else None
     change = None
-    if old is None or new is None:
+    if not baseline:
+        # A GPU the baseline card never covered: the candidate's value is new evidence, not a comparison.
+        status = "new" if new is not None else "missing"
+    elif old is None or new is None:
         status = "skip" if old is new is None and not required else "missing"
     elif old == 0:
         status = "pass"
@@ -221,6 +303,8 @@ def metric_row(old, new, *, acceptance=False, required=True):
         ratio = Decimal(str(new)) / Decimal(str(old))
         change = float((ratio - 1) * 100)
         status = "regression" if ratio <= Decimal(100 - THRESHOLD) / 100 else "pass"
+        if acceptance and floor and Decimal(str(old)) - Decimal(str(new)) < ACCEPTANCE_FLOOR:
+            status = "pass"
     return {"old": old, "new": new, "change_pct": change, "status": status}
 
 
@@ -324,8 +408,13 @@ def compare(request, out):
         for key in sorted(set(request["expected_gates"]) | old.keys() | new.keys())
         if not (key.startswith("kernel:") and key not in old and new[key] in {"pass", "skip"})
     }
+    baseline = request.get("mode") != "new"
+    if not baseline:   # no baseline: an optional check that skipped is a skip; an expected one stays missing evidence
+        for key, row in gates.items():
+            if row["new"] == "skip" and key not in request["expected_gates"]:
+                row["status"] = "skip"
     for key in request["expected_gates"]:
-        if old.get(key) in {None, "skip"} or new.get(key) is None:
+        if (baseline and old.get(key) in {None, "skip"}) or new.get(key) is None:
             gates[key]["status"] = "missing"
     for key in request["historical_passing_gates"]:
         if old.get(key) != "fail" and new.get(key) in {"fail", "skip"}:
@@ -344,16 +433,16 @@ def compare(request, out):
             metrics[prefix + key] = metric_row(
                 statistics.median(before) if before else None,
                 statistics.median(after) if after else None,
-                acceptance=bool(prefix),
+                acceptance=bool(prefix), baseline=baseline,
             )
             if not prefix:
                 sessions = request["streams4_sessions"] if key == "streams4" else request["metric_sessions"]
-                if min(len(before or ()), len(after or ())) < sessions:
+                if min(len(before or ()) if baseline else sessions, len(after or ())) < sessions:
                     metrics[key]["status"] = "missing"
     spec = [gate_acceptance([out / f"gates_{variant}/gates_spec.log", out / f"gates_{variant}.out"])
             for variant in ("fun", "staging")]
     if request.get("expected_spec_acceptance") or any(value is not None for value in spec):
-        metrics["spec_acceptance"] = metric_row(*spec, acceptance=True)
+        metrics["spec_acceptance"] = metric_row(*spec, acceptance=True, baseline=baseline, floor=False)
     return summary["runner"], gates, metrics
 
 
@@ -406,9 +495,10 @@ def validate_install(install, pin):
 
 
 def validate_preset(out, request):
-    variants = (load(out / f"model_{name}.json") for name in ("fun", "staging"))
+    names = ("staging",) if request.get("mode") == "new" else ("fun", "staging")
+    variants = (load(out / f"model_{name}.json") for name in names)
     expected = request["baseline_execution"]
-    for name, model in zip(("baseline", "candidate"), variants):
+    for name, model in zip(("candidate",) if len(names) == 1 else ("baseline", "candidate"), variants):
         preset = preset_name(model, request["device"])
         execution = model["presets"][preset]["execution"]
         if preset != request["preset"] or any(
@@ -417,6 +507,15 @@ def validate_preset(out, request):
             if name == "baseline" or key != "pool_capacity" or key in execution
         ):
             raise ValueError(f"{name} did not use the published execution on the selected device")
+
+
+def skip_report(request, required_bytes=None, reason=None):
+    """A GPU the model does not fit (required_bytes) or that is out of scope (reason): no job, and not a failure. The card
+    keeps the GPU as unsupported or not_a_target."""
+    gpu = card_lib.GPUS[request["device"]]["short"]
+    summary = reason or f"Does not fit the {gpu} (needs {required_bytes / 1e9:.1f} GB); not qualified on this GPU."
+    extra = {"required_bytes": required_bytes} if reason is None else {"skip_reason": reason}
+    return {**report(request), "verdict": "skip", **extra, "summary": summary}
 
 
 def report(request, *, runner=None, gates=None, metrics=None, package=None, memory=None, error=None):
@@ -462,9 +561,17 @@ def record_plan_failure(request, output, error):
     ))
 
 
-def plan_device(request, output, baseline, bundle_run):
+def plan_device(request, output, baseline, bundle_run, shared_presets=None):
+    """The device's job, or None when the model does not fit it (a skip report is written instead)."""
     cfg, pin, model, raw_info, lock = baseline
-    document = job_document(request, model, cfg, card_lib.normalize(raw_info), lock, bundle_run)
+    info = card_lib.normalize(raw_info)
+    mode, required = device_mode(info, request["baseline_repo"].split("/")[1], request["device"])
+    request["mode"] = mode
+    if mode in ("skip", "out_of_scope"):
+        write(output / "qualification.json", skip_report(request, required if mode == "skip" else None,
+                                                          reason=required if mode == "out_of_scope" else None))
+        return None
+    document = job_document(request, model, cfg, info, lock, bundle_run, shared_presets)
     write(output / "baseline_model.json", model, sort_keys=False)
     write(output / "baseline_info.json", raw_info)
     write(output / "baseline_lock.json", lock)
@@ -483,20 +590,34 @@ def cmd_plan(args):
         baseline = read_baseline(request)
     except (KeyError, OSError, TypeError, ValueError, SystemExit) as error:
         baseline_error = error
+    shared = {}   # device presets a newly covered pool GPU adds; the other GPUs build them too (one package)
+    if baseline_error is None and not args.device:
+        info, slug = card_lib.normalize(baseline[3]), request["baseline_repo"].split("/")[1]
+
+        def adds_preset(device):
+            try:
+                return device_mode(info, slug, device)[0] == "new" and card_lib.GPUS[device]["memory_bytes"] is not None
+            except ValueError:
+                return False
+        devices = sorted(devices, key=lambda device: not adds_preset(device))
     for device in devices:
         device_request = {**request, "device": device}
         output = args.output if args.device else args.output / device
         try:
             if baseline_error is not None:
                 raise baseline_error
-            needs_bundle = plan_device(device_request, output, baseline, args.gufo_bundle_run)
+            needs_bundle = plan_device(device_request, output, baseline, args.gufo_bundle_run, shared)
+            if device_request.get("mode") == "new" and card_lib.GPUS[device]["memory_bytes"] is not None:
+                shared[device_request["preset"]] = device_request["baseline_execution"]
         except (KeyError, OSError, TypeError, ValueError, SystemExit) as error:
             record_plan_failure(device_request, output, error)
         else:
+            if needs_bundle is None:
+                continue
             matrix.append({"device": device, "labels": json.dumps(card_lib.registry.device(device)["runner"]["labels"]),
                            "needs_bundle": needs_bundle})
-    if args.device:
-        return int(not matrix)
+    if args.device:   # a skipped GPU (does not fit, out of scope) is not a failure
+        return int(not matrix and load(output / "qualification.json").get("verdict") != "skip")
     write(args.output / "matrix.json", {"include": matrix})
     return 0
 
@@ -568,13 +689,13 @@ def cmd_collect(args):
         if (out / "card_revision.txt").read_text(encoding="utf-8").strip() != pinned:
             raise ValueError("DevLab did not fetch the requested baseline commit")
         baseline_programs = (out / "programs_sha256.txt").read_text(encoding="utf-8").strip()
-        if not DIGEST.fullmatch(baseline_programs) or (
-            out / "programs_sha256_fun.txt"
-        ).read_text(encoding="utf-8").strip() != baseline_programs:
-            raise ValueError("measured baseline programs differ from the pinned card")
+        if not DIGEST.fullmatch(baseline_programs):
+            raise ValueError("DevLab did not record the pinned card's programs")
+        if request.get("mode") != "new":   # a new GPU has no baseline variant to check
+            if (out / "programs_sha256_fun.txt").read_text(encoding="utf-8").strip() != baseline_programs:
+                raise ValueError("measured baseline programs differ from the pinned card")
+            validate_install(load(out / "sdk_fun.json"), load(args.plan / "baseline_pin.json"))
         request["baseline_programs_sha256"] = baseline_programs
-        old_install = load(out / "sdk_fun.json")
-        validate_install(old_install, load(args.plan / "baseline_pin.json"))
         new_install = load(out / "sdk_staging.json")
         validate_install(new_install, {"hrx_loom": request["candidate_sdk"], "source": "pypi"})
         validate_preset(out, request)

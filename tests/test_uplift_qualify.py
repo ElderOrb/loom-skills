@@ -25,6 +25,10 @@ class QualificationTests(unittest.TestCase):
                 self.assertEqual(uplift.metric_row(old, new)["status"], status)
         self.assertEqual(uplift.metric_row(0.5, 0, acceptance=True)["status"], "regression")
         self.assertEqual(uplift.metric_row(0, 0, acceptance=True)["status"], "pass")
+        # The absolute floor: tiny acceptance values move by more than 10 % without meaning anything.
+        self.assertEqual(uplift.metric_row(0.007, 0.005, acceptance=True)["status"], "pass")
+        self.assertEqual(uplift.metric_row(0.45, 0.43, acceptance=True)["status"], "pass")
+        self.assertEqual(uplift.metric_row(0.45, 0.40, acceptance=True)["status"], "regression")
 
     def test_preexisting_gate_failure_is_distinguished_from_regression_and_missing(self):
         cases = [("fail", "fail", "preexisting_failure"), ("fail", "pass", "pass"),
@@ -296,6 +300,172 @@ echo later
             self.assertIsNone(radeon["candidate_package_sha256"])
             self.assertFalse((args.output / "radeon-r9700/package").exists())
 
+class GpuCoverageTests(unittest.TestCase):
+    """A GPU the baseline card never covered is added when the model fits it and skipped when it does not."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        table = self.root / uplift.card_lib.registry.fit_table("radeon-r9700")
+        table.parent.mkdir(parents=True)
+        table.write_text(json.dumps([
+            {"slug": "small-loom", "w": 9e9, "kv": 1e9, "ctx": 32768, "need": 12e9, "verdict": "fits (native ctx)"},
+            {"slug": "huge-loom", "w": 70e9, "kv": 1e9, "ctx": 32768, "need": 75e9, "verdict": "does not fit"},
+        ]))
+
+    def mode(self, slug, device, devices):
+        return uplift.device_mode({"devices": devices}, slug, device, self.root)
+
+    def test_covered_gpu_is_an_uplift(self):
+        self.assertEqual(self.mode("huge-loom", "radeon-r9700", {"radeon-r9700": {"gates": {}}}), ("uplift", None))
+
+    def test_uncovered_gpu_that_fits_is_added(self):
+        self.assertEqual(self.mode("small-loom", "radeon-r9700", {"strix-halo": {}}), ("new", None))
+        self.assertEqual(self.mode("small-loom", "strix-halo", {"radeon-r9700": {}}), ("new", None))
+
+    def test_uncovered_gpu_that_does_not_fit_is_skipped(self):
+        self.assertEqual(self.mode("huge-loom", "radeon-r9700", {"radeon-r9700": {"state": "unsupported"}}),
+                         ("skip", 75_000_000_000))
+
+    def test_out_of_scope_gpu_is_skipped(self):
+        devices = {"radeon-r9700": {"state": "not_a_target", "reason": "owner: low priority"}}
+        self.assertEqual(self.mode("small-loom", "radeon-r9700", devices), ("out_of_scope", "owner: low priority"))
+        (self.root / "fleet").mkdir()
+        (self.root / "fleet/gpu_scope.json").write_text(json.dumps({"models": {"small-loom": {"strix-halo": "R9700 only"}}}))
+        self.assertEqual(self.mode("small-loom", "strix-halo", {}), ("out_of_scope", "R9700 only"))
+
+    def test_scope_entry_false_brings_a_gpu_back(self):
+        (self.root / "fleet").mkdir()
+        (self.root / "fleet/gpu_scope.json").write_text(json.dumps({"models": {"small-loom": {"radeon-r9700": False}}}))
+        devices = {"radeon-r9700": {"state": "not_a_target", "reason": "was low priority"}}
+        self.assertEqual(self.mode("small-loom", "radeon-r9700", devices), ("new", None))
+
+    def test_unified_memory_gpu_keeps_a_published_does_not_fit(self):
+        devices = {"strix-halo": {"state": "unsupported", "required_bytes": 140_000_000_000}}
+        self.assertEqual(self.mode("huge-loom", "strix-halo", devices), ("skip", 140_000_000_000))
+
+    def test_acceptance_floor_leaves_tiny_acceptance_to_the_throughput_gate(self):
+        # Below 0.03 no acceptance drop is a regression; decode throughput still gates a drafter that stops working.
+        self.assertEqual(uplift.metric_row(0.025, 0.0, acceptance=True)["status"], "pass")
+
+    def test_unsized_model_names_the_fix(self):
+        with self.assertRaisesRegex(ValueError, "fit.py --device radeon-r9700 other-loom"):
+            self.mode("other-loom", "radeon-r9700", {})
+
+    def test_new_gpu_metrics_are_evidence_not_comparisons(self):
+        self.assertEqual(uplift.metric_row(None, 50.0, baseline=False)["status"], "new")
+        self.assertEqual(uplift.metric_row(None, None, baseline=False)["status"], "missing")
+
+    def test_serving_memory_never_borrows_another_gpus_budget(self):
+        info = {"card": {}, "devices": {"radeon-r9700": {"memory_bytes": 34_000_000_000}}}
+        self.assertIsNone(uplift.serving_memory(info, None, "strix-halo"))
+        self.assertEqual(uplift.serving_memory(info, None, "radeon-r9700"), 34_000_000_000)
+
+    def test_out_of_scope_entry_never_erases_measured_results(self):
+        (self.root / "fleet").mkdir()
+        (self.root / "fleet/gpu_scope.json").write_text(json.dumps({"models": {"small-loom": {"radeon-r9700": "x"}}}))
+        with self.assertRaisesRegex(ValueError, "card has results"):
+            self.mode("small-loom", "radeon-r9700", {"radeon-r9700": {"gates": {}}})
+
+    def fixture(self):
+        pkg = ROOT / "skills/loom-benchmark/scripts/card/test/r9700/pkg"
+        return (uplift.load(pkg / "model.json"), uplift.load(pkg / "llm_config.json"), uplift.load(pkg / "model.json.lock"))
+
+    def test_new_pool_gpu_measures_the_candidate_alone_on_its_device_preset(self):
+        model, cfg, lock = self.fixture()
+        self.assertNotIn("chat-r9700", model["presets"])
+        request = {"device": "radeon-r9700", "mode": "new", "baseline_repo": "loom-fun/unsloth-Qwen3-0.6B-loom",
+                   "baseline_revision": "b" * 40, "candidate_sdk_selector": "0.3.0"}
+        info = {"devices": {"strix-halo": {"gates": {"compare": {"status": "pass"}}}}}
+        [job] = uplift.job_document(request, model, cfg, info, lock)["jobs"]
+        self.assertEqual(request["preset"], "chat-r9700")
+        self.assertEqual({v["name"] for v in job["variants"]}, {"staging", "stagingnd"})
+        self.assertFalse([step for step in job["steps"] if step.split(":")[1] in ("fun", "funnd")])
+        self.assertEqual(request["historical_passing_gates"], [])
+        self.assertGreater(request["metric_sessions"], 0)
+        built = next(v for v in job["variants"] if v["name"] == "staging")
+        self.assertEqual(built["preset_execution"]["chat-r9700"], request["baseline_execution"])
+
+    def test_every_gpu_builds_the_preset_a_newly_covered_gpu_adds(self):
+        model, cfg, lock = self.fixture()
+        shared = {"chat-r9700": {**model["presets"]["chat"]["execution"], "context_capacity": 17408}}
+        request = {"device": "strix-halo", "mode": "uplift", "baseline_repo": "loom-fun/unsloth-Qwen3-0.6B-loom",
+                   "baseline_revision": "b" * 40, "candidate_sdk_selector": "0.3.0"}
+        info = {"devices": {"strix-halo": {"gates": {"compare": {"status": "pass"}}}}}
+        [job] = uplift.job_document(request, model, cfg, info, lock, shared_presets=shared)["jobs"]
+        built = next(v for v in job["variants"] if v["name"] == "staging")
+        self.assertEqual(built["preset_execution"]["chat-r9700"], shared["chat-r9700"])
+        self.assertEqual(request["preset"], "chat")
+
+    def test_new_gpu_comparison_needs_the_candidate_alone(self):
+        request = {"mode": "new", "expected_gates": ["compare", "kernel_tests"], "historical_passing_gates": [],
+                   "expected_metrics": ["decode", "prefill_1k"], "expected_acceptance": [],
+                   "metric_sessions": 2, "streams4_sessions": 2}
+        with tempfile.TemporaryDirectory() as folder:
+            out = Path(folder)
+            uplift.write(out / "summary.json", {"job": uplift.JOB, "runner": "devlab-test", "results": {}})
+            uplift.write(out / "gates_staging/gates.json", {"level": "full", "gates": {"compare": {"pass": True}}})
+            after = {"decode": [90, 91], "prefill_1k": [180]}
+            with patch.object(uplift, "read_metrics", side_effect=[({}, {}), (after, {})]), \
+                    patch.object(uplift, "read_gates", side_effect=lambda out, variant, results: (
+                        {} if variant == "fun" else {"compare": "pass", "kernel_tests": "skip", "vision": "skip"})):
+                _, gates, metrics = uplift.compare(request, out)
+        self.assertEqual(gates["compare"]["status"], "pass")
+        self.assertEqual(gates["kernel_tests"]["status"], "missing")   # expected: a skip is no evidence
+        self.assertEqual(gates["vision"]["status"], "skip")            # optional: a skip is a skip
+        self.assertEqual(metrics["decode"]["status"], "new")
+        self.assertEqual(metrics["prefill_1k"]["status"], "missing")   # fewer sessions than planned
+
+    def test_pool_gpu_card_settings_are_the_served_ones(self):
+        import uplift_publish
+        model = {"presets": {"chat": {"execution": {"context_capacity": 131072}}}}
+        record = {"device_results": {
+            "strix-halo": {"verdict": "pass", "baseline_execution": {"context_capacity": 131072}},
+            "radeon-r9700": {"verdict": "pass", "baseline_execution": {"context_capacity": 17408},
+                             "served_memory_bytes": 34_000_000_000}}}
+        self.assertEqual(uplift_publish.pool_gpu_settings(record, model),
+                         ["--served-context", "radeon-r9700=17408", "--gpu-memory", "radeon-r9700=34000000000"])
+        record["device_results"]["radeon-r9700"]["baseline_execution"]["context_capacity"] = 131072
+        self.assertEqual(uplift_publish.pool_gpu_settings(record, model), ["--gpu-memory", "radeon-r9700=34000000000"])
+
+    def test_plan_builds_a_new_pool_gpus_preset_on_every_gpu(self):
+        args = SimpleNamespace(repo="loom-fun/Example", revision="b" * 40, candidate_sdk="0.3.0",
+                               generator_revision="a" * 40, device=None, gufo_bundle_run=None)
+        fixture = ROOT / "skills/loom-benchmark/scripts/card/test/r9700/pkg"
+        files = {"llm_config.json": uplift.load(fixture / "llm_config.json"),
+                 "model.json": uplift.load(fixture / "model.json"),
+                 "model.json.lock": uplift.load(fixture / "model.json.lock"),
+                 "info.json": {"schema": "loom-card/3", "devices": {"strix-halo": {"gates": {}}}}}
+        seen = []
+
+        def job(request, *_args):
+            shared = _args[-1]
+            seen.append((request["device"], dict(shared)))
+            if request["device"] == "radeon-r9700":
+                request.update(preset="chat-r9700", baseline_execution={"context_capacity": 17408})
+            else:
+                request.update(preset="chat", baseline_execution={"context_capacity": 131072})
+            return {"jobs": [{"steps": ["gates:staging:full"]}]}
+
+        modes = {"strix-halo": ("uplift", None), "radeon-r9700": ("new", None)}
+        with tempfile.TemporaryDirectory() as folder:
+            args.output = Path(folder)
+            with patch.object(uplift, "hub_json", return_value={"sha": "c" * 40}), patch.object(
+                uplift, "pinned_card", side_effect=lambda repo, revision, name, **kwargs: files[name],
+            ), patch.object(uplift, "job_document", side_effect=job), patch.object(
+                uplift, "device_mode", side_effect=lambda info, slug, device, *a: modes[device],
+            ):
+                self.assertEqual(uplift.cmd_plan(args), 0)
+        # The new pool GPU is planned first; the covered GPU then builds its preset too (one package).
+        self.assertEqual(seen, [("radeon-r9700", {}), ("strix-halo", {"chat-r9700": {"context_capacity": 17408}})])
+
+    def test_perf_seed_fixes_the_prompts(self):
+        text = (ROOT / "skills/loom-benchmark/scripts/perf.py").read_text()
+        self.assertIn('nonce = f"seed {a.seed}" if a.seed is not None else str(time.time())', text)
+        script = (ROOT / ".github/scripts/devlab_perf.sh").read_text()
+        self.assertIn('seedargs=(--seed "uplift-${p3:-short}-${pseeds[$skey]}-$i")', script)
+        self.assertNotIn("--decode-32k-tokens 512", script)
 
 if __name__ == "__main__":
     unittest.main()
