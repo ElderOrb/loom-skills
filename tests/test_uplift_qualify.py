@@ -324,6 +324,13 @@ class GpuCoverageTests(unittest.TestCase):
         self.assertEqual(self.mode("huge-loom", "radeon-r9700", {"radeon-r9700": {"state": "unsupported"}}),
                          ("skip", 75_000_000_000))
 
+    def test_out_of_scope_gpu_is_skipped(self):
+        devices = {"radeon-r9700": {"state": "not_a_target", "reason": "owner: low priority"}}
+        self.assertEqual(self.mode("small-loom", "radeon-r9700", devices), ("out_of_scope", "owner: low priority"))
+        (self.root / "fleet").mkdir()
+        (self.root / "fleet/gpu_scope.json").write_text(json.dumps({"models": {"small-loom": {"strix-halo": "R9700 only"}}}))
+        self.assertEqual(self.mode("small-loom", "strix-halo", {}), ("out_of_scope", "R9700 only"))
+
     def test_unsized_model_names_the_fix(self):
         with self.assertRaisesRegex(ValueError, "fit.py --device radeon-r9700 other-loom"):
             self.mode("other-loom", "radeon-r9700", {})

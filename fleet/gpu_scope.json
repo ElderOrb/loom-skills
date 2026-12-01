@@ -1,0 +1,14 @@
+{
+ "_comment": "GPUs a model is deliberately not qualified on (owner decision). uplift_qualify.device_mode skips them without a failure, and the published card carries devices.<gpu>.state = not_a_target with this reason, so later uplifts keep skipping them even after this entry is removed.",
+ "models": {
+  "jdopensource-JoyAI-LLM-Flash-loom": {
+   "radeon-r9700": "Out of scope for the R9700 (low priority): its MLA decode kernel does not compile for RDNA4 on SDK 0.3.0."
+  },
+  "SenseNova-U1.6-MoT-R9700-loom": {
+   "strix-halo": "Out of scope for Strix Halo (low priority): an R9700-specific package."
+  },
+  "thinkingmachines-TML-d24-varloop-research-loom": {
+   "radeon-r9700": "Out of scope for the R9700 (low priority): a research model the fleet sizing kit cannot build."
+  }
+ }
+}

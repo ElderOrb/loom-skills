@@ -100,8 +100,8 @@ def validate_devices(qualification, digests):
             raise ValueError(f"{gpu}: device report needs a conclusive pass, fail or skip")
         if state == "skip":   # the model does not fit this GPU (uplift_qualify.device_mode): no evidence, not a failure
             if report.get("gates") or report.get("metrics") or any(report.get(name) for name in PACKAGE_DIGESTS) \
-                    or type(report.get("required_bytes")) is not int:
-                raise ValueError(f"{gpu}: a skipped GPU must carry only its required memory")
+                    or (type(report.get("required_bytes")) is not int) == (not report.get("skip_reason")):
+                raise ValueError(f"{gpu}: a skipped GPU must carry only its required memory or its out-of-scope reason")
             continue
         all_pass &= state == "pass"
         pair = [report.get(name) for name in PACKAGE_DIGESTS]
@@ -227,8 +227,9 @@ def generate_info(api, out, record):
     references = dict(old)
     old["devices"] = {gpu: {"state": "not_measured"} for gpu in old["devices"].keys() | set(QUALIFICATION_DEVICES)}
     for gpu, report in record["device_results"].items():
-        if report.get("verdict") == "skip":   # the model does not fit this GPU: the card says so
-            old["devices"][gpu] = {"state": "unsupported", "required_bytes": report["required_bytes"]}
+        if report.get("verdict") == "skip":   # the card says why: does not fit, or out of scope (later uplifts keep skipping it)
+            old["devices"][gpu] = ({"state": "not_a_target", "reason": report["skip_reason"]} if report.get("skip_reason")
+                                   else {"state": "unsupported", "required_bytes": report["required_bytes"]})
     old["sources"] = {}
     old["versions"].pop("package", None)
     old["card"].pop("features", None)

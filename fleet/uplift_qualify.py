@@ -120,10 +120,22 @@ def preset_name(model, device):
 BASELINE_VARIANTS = {"fun", "funnd"}
 
 
+def out_of_scope(info, slug, device, root=ROOT):
+    """The owner's reason a GPU is not a target of this model: the card's not_a_target state, else fleet/gpu_scope.json."""
+    dev = (info.get("devices") or {}).get(device) or {}
+    if dev.get("state") == "not_a_target":
+        return dev.get("reason") or "Not a target GPU of this model."
+    path = root / "fleet/gpu_scope.json"
+    return (load(path)["models"].get(slug) or {}).get(device) if path.exists() else None
+
+
 def device_mode(info, slug, device, root=ROOT):
     """How a GPU takes part in the uplift: ("uplift", None) when the baseline card has results on it (A/B against
     them), ("new", None) when it has none but the model fits (qualify the candidate alone and add the GPU to the
     card), ("skip", required_bytes) when the model does not fit (not a failure: the card keeps saying so)."""
+    reason = out_of_scope(info, slug, device, root)
+    if reason:
+        return "out_of_scope", reason
     if card_lib.has_results((info.get("devices") or {}).get(device)):
         return "uplift", None
     if card_lib.GPUS[device]["memory_bytes"] is None:
@@ -473,11 +485,13 @@ def validate_preset(out, request):
             raise ValueError(f"{name} did not use the published execution on the selected device")
 
 
-def skip_report(request, required_bytes):
-    """A GPU the model does not fit: no job, and not a failure. The card keeps the GPU as unsupported."""
+def skip_report(request, required_bytes=None, reason=None):
+    """A GPU the model does not fit (required_bytes) or that is out of scope (reason): no job, and not a failure. The card
+    keeps the GPU as unsupported or not_a_target."""
     gpu = card_lib.GPUS[request["device"]]["short"]
-    return {**report(request), "verdict": "skip", "required_bytes": required_bytes,
-            "summary": f"Does not fit the {gpu} (needs {required_bytes / 1e9:.1f} GB); not qualified on this GPU."}
+    summary = reason or f"Does not fit the {gpu} (needs {required_bytes / 1e9:.1f} GB); not qualified on this GPU."
+    extra = {"required_bytes": required_bytes} if reason is None else {"skip_reason": reason}
+    return {**report(request), "verdict": "skip", **extra, "summary": summary}
 
 
 def report(request, *, runner=None, gates=None, metrics=None, package=None, memory=None, error=None):
@@ -529,8 +543,9 @@ def plan_device(request, output, baseline, bundle_run):
     info = card_lib.normalize(raw_info)
     mode, required = device_mode(info, request["baseline_repo"].split("/")[1], request["device"])
     request["mode"] = mode
-    if mode == "skip":
-        write(output / "qualification.json", skip_report(request, required))
+    if mode in ("skip", "out_of_scope"):
+        write(output / "qualification.json", skip_report(request, required if mode == "skip" else None,
+                                                          reason=required if mode == "out_of_scope" else None))
         return None
     document = job_document(request, model, cfg, info, lock, bundle_run)
     write(output / "baseline_model.json", model, sort_keys=False)
