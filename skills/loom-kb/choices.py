@@ -785,7 +785,7 @@ NOT("transport between a generator and its subprocesses (set by the caller from 
     "FLASH2_NAME", "FLASH2_KV_FN", "FLASH2_SCALE", "FLASH2_POS_BYTES")
 NOT("kernel-test selection (which cases make_kernel_tests.py writes), not a model choice", "FLASH_TESTS", "GEMM_TESTS", "MOE_TESTS",
     "MOE_GEMM_TESTS", "DRAFTER_TESTS", "KTEST_GEMM_ALL", "KTEST_GEMM_ERR", "KTEST_HEADS_SFX", "KTEST_LLM", "PREFILL_CONT",
-    "DEVICE_ARCH", "VISION_TEST_RDNA4")
+    "DEVICE_ARCH", "VISION_TEST_RDNA4", "VISION_TEST_EMIT")
 NOT("draft/tune.py harness or its recorded result (the tuned drafting config is llm_config drafter.*, the optimizer's choice)",
     "TUNE_BASELINE", "TUNE_CTX_MAX", "TUNE_KIND", "TUNE_LONG", "TUNE_NGRAM", "TUNE_PRIOR", "TUNE_REQUIRE_DRAFT", "TUNE_UNGATED",
     "SPEC_OCC_MIN", "SPEC_CTX_MAX", "MEMORY_GIB")
