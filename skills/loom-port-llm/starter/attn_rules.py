@@ -17,6 +17,7 @@ ATTN_GQA_FROM = int(os.environ.get("ATTN_GQA_FROM", "4096"))
 # (8 KV heads, ngram d2) 24.9 -> 29.7. ATTN_GQA_DRAFT=0: nodraft only. Not with the segment path (<= 2 KV heads, gen_llm.seg_tokens).
 ATTN_GQA_DRAFT = os.environ.get("ATTN_GQA_DRAFT", "1") == "1"
 GQA_D64 = os.environ.get("ATTN_GQA_D64", "0") == "1"   # head_dim 64 (Granite 40/8 heads): the K/V-once body too (A/B switch)
+GQA_MT = os.environ.get("ATTN_GQA_MT", "0") == "1"   # nodraft packages with the K/V-once body keep the multi-token split path too (A/B switch)
 GQA_D256 = os.environ.get("ATTN_GQA_D256", "1") == "1"   # head_dim 256 (qwen35 hybrids, 252 VGPRs) carries the body in drafting packages too
 # per-target (loom-kb per_target): the gfx12 twin g_attention_split_rdna4 reads ATTN_GQA_D256__RDNA4 (unset = the same as the gfx11 kernel)
 from flash2_rdna4 import twin_env  # noqa: E402

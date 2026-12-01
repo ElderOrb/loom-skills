@@ -78,6 +78,7 @@ for s in $(q "print(' '.join(e['steps']))"); do
       serve_all || continue
       for v in $names; do
         [ "$v" = "$base" ] && continue
+        cmp -s "ab/$base/pkg/program/llm.loom" "ab/$v/pkg/program/llm.loom" && { echo "ab: $v has $base's text program (llm.loom): skipped" | tee -a "$OUT/summary.txt"; continue; }
         step "ab $base vs $v: $p1 x${p2:-5}"
         ( cd "$OUT" && "$T" "$O/ab_perf.py" "$url" "ab-$base" "ab-$v" --metrics "$p1" --rounds "${p2:-5}" --log ab_log.jsonl --label "$v" ) 2>&1 | tail -8 | tee -a "$OUT/summary.txt"
       done;;
