@@ -39,7 +39,7 @@ Run this from a loom-skills checkout with an authenticated GitHub CLI:
 python fleet/uplift_dispatch.py MODEL_SLUG X.Y.Z
 ```
 
-The wrapper resolves the current production commit and dispatches the workflow on main.
+The wrapper resolves the current production commit and dispatches the workflow on main. Only Loom LLM packages are uplifted: `fleet/uplift_eligibility.py` refuses image packages and the repos listed in `fleet/uplift_exclude.json` (owner decisions), both in the wrapper and before the workflow plans, so no DevLab job or uplift issue is created for them. `python fleet/uplift_eligibility.py --list` prints the eligible repos for a fleet sweep.
 Supply `--gufo-bundle-run RUN_ID` when the published card passed
 the logits gate. The run must have a retained `gufo-bundle` artifact. Use `--dry-run` to print the
 resolved dispatch or `--qualify-only` to collect DevLab evidence without publication.

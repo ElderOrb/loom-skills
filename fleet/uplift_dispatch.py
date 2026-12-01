@@ -26,6 +26,10 @@ def main():
         parser.error("the bundle run must be a positive integer")
 
     repo = f"loom-fun/{slug}"
+    import uplift_eligibility
+    why = uplift_eligibility.check(repo)
+    if why:
+        parser.error(f"{repo} is not eligible for an SDK uplift: {why}")
     with urlopen(f"https://huggingface.co/api/models/{repo}", timeout=30) as response:
         model = json.load(response)
     revision = model.get("sha", "")
