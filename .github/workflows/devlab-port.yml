@@ -67,6 +67,7 @@ jobs:
           SK=$GITHUB_WORKSPACE/skills
           if [ "$sref" != - ]; then
             mkdir -p "$D/skills-src"; git archive "$sref" skills | tar -x -C "$D/skills-src"; SK=$D/skills-src/skills
+            export LOOM_SKILLS_COMMIT=$(git rev-parse "$sref^{commit}")   # the snapshot has no .git: build.py stamps this commit
             echo "skills from $sref ($(git log -1 --format=%h "$sref"))"
           fi
           echo "branch $(git rev-parse --short HEAD), skills ${sref}, reference=$ref" | tee "$D/job.txt"
