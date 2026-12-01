@@ -370,7 +370,8 @@
         "base"
       ],
       "files": [
-        "bench.loom"
+        "bench.loom",
+        "bench_parts.loom"
       ],
       "tests": [
         "test_granite.loom",
