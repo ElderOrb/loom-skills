@@ -296,6 +296,46 @@ echo later
             self.assertIsNone(radeon["candidate_package_sha256"])
             self.assertFalse((args.output / "radeon-r9700/package").exists())
 
+class GpuCoverageTests(unittest.TestCase):
+    """A GPU the baseline card never covered is added when the model fits it and skipped when it does not."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        table = self.root / uplift.card_lib.registry.fit_table("radeon-r9700")
+        table.parent.mkdir(parents=True)
+        table.write_text(json.dumps([
+            {"slug": "small-loom", "w": 9e9, "kv": 1e9, "ctx": 32768, "need": 12e9, "verdict": "fits (native ctx)"},
+            {"slug": "huge-loom", "w": 70e9, "kv": 1e9, "ctx": 32768, "need": 75e9, "verdict": "does not fit"},
+        ]))
+
+    def mode(self, slug, device, devices):
+        return uplift.device_mode({"devices": devices}, slug, device, self.root)
+
+    def test_covered_gpu_is_an_uplift(self):
+        self.assertEqual(self.mode("huge-loom", "radeon-r9700", {"radeon-r9700": {"gates": {}}}), ("uplift", None))
+
+    def test_uncovered_gpu_that_fits_is_added(self):
+        self.assertEqual(self.mode("small-loom", "radeon-r9700", {"strix-halo": {}}), ("new", None))
+        self.assertEqual(self.mode("small-loom", "strix-halo", {"radeon-r9700": {}}), ("new", None))
+
+    def test_uncovered_gpu_that_does_not_fit_is_skipped(self):
+        self.assertEqual(self.mode("huge-loom", "radeon-r9700", {"radeon-r9700": {"state": "unsupported"}}),
+                         ("skip", 75_000_000_000))
+
+    def test_unsized_model_names_the_fix(self):
+        with self.assertRaisesRegex(ValueError, "fit.py --device radeon-r9700 other-loom"):
+            self.mode("other-loom", "radeon-r9700", {})
+
+    def test_new_gpu_metrics_are_evidence_not_comparisons(self):
+        self.assertEqual(uplift.metric_row(None, 50.0, baseline=False)["status"], "new")
+        self.assertEqual(uplift.metric_row(None, None, baseline=False)["status"], "missing")
+
+    def test_serving_memory_falls_back_to_another_gpu(self):
+        info = {"card": {}, "devices": {"radeon-r9700": {"memory_bytes": 34_000_000_000}}}
+        self.assertEqual(uplift.serving_memory(info, None, "strix-halo"), 34_000_000_000)
+
 
 if __name__ == "__main__":
     unittest.main()

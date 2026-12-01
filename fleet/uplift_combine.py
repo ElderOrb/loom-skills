@@ -19,11 +19,15 @@ def combine(results, output):
     for device in DEVICES:
         directory = results / device
         report = load(directory / "qualification.json")
-        if report["device"] != device or report["verdict"] not in ("pass", "fail"):
+        if report["device"] != device or report["verdict"] not in ("pass", "fail", "skip"):
             raise ValueError(f"{device}: invalid device qualification")
+        reports[device] = report
+        if report["verdict"] == "skip":   # the model does not fit this GPU: not a failure
+            if report["gates"] or report["metrics"] or report["candidate_package_sha256"]:
+                raise ValueError(f"{device}: a skipped GPU carries no evidence")
+            continue
         if report["verdict"] == "fail":
             failures.append(f"{device}: {report['summary']}")
-        reports[device] = report
         digests = (report["candidate_package_sha256"], report["candidate_programs_sha256"])
         if all(digests):
             package = directory / "package"
@@ -39,6 +43,9 @@ def combine(results, output):
         if first[field] != second[field]:
             raise ValueError(f"device reports disagree on {field}")
         combined[field] = first[field]
+    skipped = [device for device, r in reports.items() if r["verdict"] == "skip"]
+    if len(skipped) == len(reports):
+        failures.append("The model fits none of the qualification GPUs.")
     if len(set(packages.values())) > 1:
         failures.append("The GPUs qualified different candidate packages.")
     for group in ("gates", "metrics"):
@@ -48,7 +55,8 @@ def combine(results, output):
     combined.update(device_results=reports, candidate_package_sha256=package_hash,
                     candidate_programs_sha256=programs_hash, qualified_at=max(r["qualified_at"] for r in reports.values()),
                     verdict="fail" if failures else "pass",
-                    summary=" ".join(failures) if failures else "Both GPUs passed qualification.")
+                    summary=" ".join(failures) if failures else (
+                        "Every GPU the model fits passed qualification." if skipped else "Both GPUs passed qualification."))
     output.mkdir(parents=True, exist_ok=True)
     if packages:
         shutil.copytree(results / next(iter(packages)) / "package", output / "package")

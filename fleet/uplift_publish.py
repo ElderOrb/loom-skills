@@ -96,8 +96,13 @@ def validate_devices(qualification, digests):
         if any(report.get(pin) != qualification.get(pin) for pin in pins):
             raise ValueError(f"{gpu}: device report does not match the combined qualification pins")
         state = report.get("verdict")
-        if state not in ("pass", "fail"):
-            raise ValueError(f"{gpu}: device report needs a conclusive pass or fail")
+        if state not in ("pass", "fail", "skip"):
+            raise ValueError(f"{gpu}: device report needs a conclusive pass, fail or skip")
+        if state == "skip":   # the model does not fit this GPU (uplift_qualify.device_mode): no evidence, not a failure
+            if report.get("gates") or report.get("metrics") or any(report.get(name) for name in PACKAGE_DIGESTS) \
+                    or type(report.get("required_bytes")) is not int:
+                raise ValueError(f"{gpu}: a skipped GPU must carry only its required memory")
+            continue
         all_pass &= state == "pass"
         pair = [report.get(name) for name in PACKAGE_DIGESTS]
         if all(matches(r"[0-9a-f]{64}", digest) for digest in pair):
@@ -116,7 +121,8 @@ def validate_devices(qualification, digests):
             raise ValueError(f"combined {group} does not match the device reports")
     if digests != (package_options[0] if package_options else [None, None]):
         raise ValueError("combined candidate must match the first available qualified package")
-    common_pass = all_pass and len(package_options) == 2 and package_options[0] == package_options[1]
+    measured = sum(reports[gpu].get("verdict") != "skip" for gpu in QUALIFICATION_DEVICES)
+    common_pass = all_pass and measured > 0 and len(package_options) == measured and len(set(map(tuple, package_options))) == 1
     if (qualification["verdict"] == "pass") != common_pass:
         raise ValueError("publication requires both devices to pass the same candidate package")
 
@@ -171,6 +177,8 @@ class CardEvidenceError(ValueError):
 def restore_comparisons(old, info, record):
     """Keep independent engine measurements under the original run and date."""
     for gpu, report in record["device_results"].items():
+        if report.get("verdict") == "skip":
+            continue
         dev = info["devices"].get(gpu, {})
         prior = old["devices"].get(gpu, {})
         perf = dev.get("performance")
@@ -218,6 +226,9 @@ def generate_info(api, out, record):
     # Keep device entries without attributing the baseline SDK's measurements to the new package.
     references = dict(old)
     old["devices"] = {gpu: {"state": "not_measured"} for gpu in old["devices"].keys() | set(QUALIFICATION_DEVICES)}
+    for gpu, report in record["device_results"].items():
+        if report.get("verdict") == "skip":   # the model does not fit this GPU: the card says so
+            old["devices"][gpu] = {"state": "unsupported", "required_bytes": report["required_bytes"]}
     old["sources"] = {}
     old["versions"].pop("package", None)
     old["card"].pop("features", None)
@@ -229,7 +240,7 @@ def generate_info(api, out, record):
     evidence_files, memory = [], []
     for gpu in QUALIFICATION_DEVICES:
         report = record["device_results"][gpu]
-        if any(report[name] != record[name] for name in PACKAGE_DIGESTS):
+        if report.get("verdict") == "skip" or any(report[name] != record[name] for name in PACKAGE_DIGESTS):
             continue
         evidence = out.parent / f"evidence-{gpu}.json"
         card_lib.write_json(evidence, candidate_evidence(report))

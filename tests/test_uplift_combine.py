@@ -5,8 +5,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "fleet"))
 import uplift_combine as uplift
-from uplift_qualify import report, write
-from uplift_publish import qualification_record
+from uplift_qualify import report, skip_report, write
+from uplift_publish import qualification_record, validate_devices
 
 
 class CombinedQualificationTests(unittest.TestCase):
@@ -27,6 +27,25 @@ class CombinedQualificationTests(unittest.TestCase):
         row = {"old": 100, "new": 90 if regression else 101, "status": "regression" if regression else "pass"}
         record = report(request, gates={"chat": {"status": "pass"}}, metrics={"decode": row}, package=package)
         write(directory / "qualification.json", record)
+
+    def skipped(self, device):
+        request = dict.fromkeys(uplift.SHARED)
+        request.update(schema=1, device=device, baseline_revision="a" * 40, generator_revision="b" * 40,
+                       baseline_repo="loom-fun/test", baseline_sdk="0.2.0", candidate_sdk="0.3.0")
+        write(self.root / device / "qualification.json", skip_report(request, 41_000_000_000))
+
+    def test_gpu_the_model_does_not_fit_is_skipped_not_failed(self):
+        self.evidence("strix-halo")
+        self.skipped("radeon-r9700")
+        result = uplift.combine(self.root, self.root / "out")
+        self.assertEqual(result["verdict"], "pass")
+        self.assertEqual(set(result["metrics"]), {"strix-halo/decode"})
+        validate_devices(result, [result["candidate_programs_sha256"], result["candidate_package_sha256"]])
+
+    def test_model_that_fits_no_gpu_fails(self):
+        for device in uplift.DEVICES:
+            self.skipped(device)
+        self.assertEqual(uplift.combine(self.root, self.root / "out")["verdict"], "fail")
 
     def test_both_pass_on_identical_package(self):
         for device in uplift.DEVICES:
