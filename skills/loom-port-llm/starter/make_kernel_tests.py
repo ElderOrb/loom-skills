@@ -615,12 +615,12 @@ HEAD_PIECE_SETS = [(m.group(1), int(m.group(2)), int(m.group(3)), int(m.group(4)
                    for m in _re_hp.finditer(r"// head pieces: (\S+) rows=(\d+) piece=(\d+) n=(\d+) fmt=(\w+) suffix=(\S*) on (%\w+)", _pkg_llm_text() or "")]
 VHEAD = next((p for p in HEAD_PIECE_SETS if p[6] == "%weights"), None)   # the verified head is a load-time Q8_0 copy of a BF16 head
 # The paged KV arena's V layout of the package under test. This kit stores V position-major (a position's KVH x D
-# values, like K). A program whose g_qk_rope_store writes each 16-position page of V transposed (V^T: KVH x D x 16,
-# `view<KVHxDx16xf16>` at %v_offset; the published SDK 0.3.0 Strix program of unsloth-Qwen3.5-35B-A3B-loom, from an
-# optimization kit outside this repository) reads V that way in its attention kernels: the cases that write K/V
-# straight into an arena write it in the package's layout (kv_arena), or every flash case fails on the layout alone.
-VT_PAGES = bool(_re_hp.search(rf"%v_cache = buffer\.view %arena\[%v_offset\] : buffer -> view<{KVH}x{D}x16xf16>",
-                              _pkg_llm_text() or ""))
+# values, like K). A program whose KV store writes each 16-position page of V transposed (vt_pages.py: the published
+# SDK 0.3.0 Strix program of unsloth-Qwen3.5-35B-A3B-loom, from an optimization kit outside this repository) reads V
+# that way in its attention kernels: the cases that write K/V straight into an arena write it in the package's layout
+# (kv_arena), or every flash case fails on the layout alone.
+import vt_pages  # noqa: E402
+VT_PAGES = vt_pages.is_vt(_pkg_llm_text() or "") == (KVH, D)
 
 
 def kv_arena(a):

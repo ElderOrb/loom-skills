@@ -77,6 +77,26 @@ class QualificationTests(unittest.TestCase):
         r9700_built = [v for v in job["variants"] if "build" in v]
         self.assertEqual(strix_built, r9700_built)
 
+    def test_published_candidate_programs_replace_the_rebuild(self):
+        fixture = ROOT / "skills/loom-benchmark/scripts/card/test/r9700/pkg"
+        model, cfg, lock = [uplift.load(fixture / f) for f in ("model.json", "llm_config.json", "model.json.lock")]
+        ref = "loom-fun-staging/unlisted@" + "c" * 40
+        request = {"device": "radeon-r9700", "baseline_repo": "loom-fun/unlisted", "baseline_revision": "a" * 40,
+                   "candidate_sdk_selector": "0.3.0", "candidate_programs": ref}
+        info = {"devices": {"radeon-r9700": {"memory_bytes": 23_000_000_000}}}
+        [job] = uplift.job_document(request, model, cfg, info, lock)["jobs"]
+        variants = {v["name"]: v for v in job["variants"]}
+        for name in ("staging", "stagingnd"):
+            self.assertNotIn("build", variants[name])
+            self.assertNotIn("build_args", variants[name])
+            self.assertEqual((variants[name]["card"], variants[name]["program_fixes"], variants[name]["sdk"]), (ref, True, "0.3.0"))
+            self.assertEqual(variants[name]["preset_execution"][request["preset"]], request["baseline_execution"])
+        self.assertNotIn("program_fixes", variants["fun"])
+        args = type("A", (), {"repo": "loom-fun/unlisted", "revision": "a" * 40, "generator_revision": "b" * 40,
+                              "candidate_sdk": "0.3.0", "candidate_programs": "loom-fun-staging/other@" + "c" * 40})
+        with self.assertRaisesRegex(ValueError, "candidate programs"):
+            uplift.model_request(args)
+
     def test_missing_fit_row_uses_only_a_published_budget_within_the_device(self):
         fixture = ROOT / "skills/loom-benchmark/scripts/card/test/r9700/pkg"
         model, cfg, lock = [uplift.load(fixture / f) for f in ("model.json", "llm_config.json", "model.json.lock")]

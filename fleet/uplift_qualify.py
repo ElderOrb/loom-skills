@@ -94,6 +94,12 @@ def model_request(args):
     if not SDK.fullmatch(args.candidate_sdk):
         raise ValueError("candidate SDK must be a released PyPI version X.Y.Z")
     staging_repo = "loom-fun-staging/" + args.repo.split("/")[-1]
+    programs = getattr(args, "candidate_programs", None) or None
+    if programs is not None:
+        org, _, rest = programs.partition("/")
+        name, _, revision = rest.partition("@")
+        if org not in ("loom-fun", "loom-fun-staging") or name != args.repo.split("/")[-1] or not SHA.fullmatch(revision):
+            raise ValueError("candidate programs must be ORG/NAME@SHA of this model in loom-fun or loom-fun-staging")
     head = hub_json(f"api/models/{staging_repo}", allow_absent=True)
     parent = head["sha"] if head is not None else None
     if parent is not None and not SHA.fullmatch(parent):
@@ -107,6 +113,9 @@ def model_request(args):
         "candidate_sdk": args.candidate_sdk.split(":")[-1],
         "candidate_sdk_selector": args.candidate_sdk,
         "generator_revision": args.generator_revision,
+        # A published package the kit cannot regenerate (its generator is outside this repository): its programs, with the
+        # kit's fixes of such programs (starter/vt_pages.py), are the candidate instead of a rebuild.
+        **({"candidate_programs": programs} if programs else {}),
         "staging_repo": staging_repo,
         "staging_parent": parent,
         "job": JOB,
@@ -257,7 +266,11 @@ def job_document(request, model, cfg, info, lock, bundle_run=None, shared_preset
             if key.startswith("require_preset_"):
                 del variant[key]
         variant["execution"] = {"draft_depth": 0} if nodraft else {}
-        if "build" in variant:
+        if "build" in variant and request.get("candidate_programs"):
+            del variant["build"]
+            variant.pop("build_args", None)
+            variant.update(card=request["candidate_programs"], program_fixes=True)
+        if "build" in variant or variant.get("program_fixes"):
             variant["preset_execution"] = presets
     job["steps"] = [step for step in job["steps"] if not step.startswith("textmatch:")]
     job["steps"] += ["func:fun", "ktest:fun", "gates:fun:full"]
@@ -453,14 +466,18 @@ def stage_package(local, out, baseline_model, baseline_lock, candidate_install, 
     model = sdk_package.carry_over(baseline_model, load(local / "model.json"))
     cfg = portable_config(load(local / "llm_config.json"))
     generator = cfg["generator"]
-    if generator["skills_commit"] != request["generator_revision"] or generator.get("dirty") or generator.get("dirty_choices"):
+    if request.get("candidate_programs"):
+        # Published programs: their generator stays as recorded; the dispatched commit applied its program fixes.
+        generator["program_fixes"] = {"skills_commit": request["generator_revision"], "programs": request["candidate_programs"]}
+    elif generator["skills_commit"] != request["generator_revision"] or generator.get("dirty") or generator.get("dirty_choices"):
         raise ValueError("candidate generator provenance does not match the clean dispatched commit")
     # The wheel pins the toolchain. Optional branch and commit lookups can differ
     # between runners even when the installed wheel matches byte for byte.
     sdk = {key: candidate_install[key] for key in ("hrx_loom", "source", "wheel_sha256")}
     if not DIGEST.fullmatch(sdk["wheel_sha256"]):
         raise ValueError("candidate SDK did not record the installed wheel fingerprint")
-    validate_install(generator.get("hrx_loom", {}), sdk)
+    if not request.get("candidate_programs"):   # published programs record the toolchain that generated them, not this one
+        validate_install(generator.get("hrx_loom", {}), sdk)
     generator["hrx_loom"] = dict(sdk)
     cfg["sdk"] = sdk
     if baseline_lock.get("scope", "assets") != "assets":
@@ -707,7 +724,11 @@ def cmd_collect(args):
         candidate_programs = (out / "programs_sha256_staging.txt").read_text(encoding="utf-8").strip()
         if card_lib.programs_sha256(candidate) != candidate_programs or not candidate_programs:
             raise ValueError("candidate programs differ from those recorded on DevLab")
-        log = (out / "build_staging.log").read_text(encoding="utf-8")
+        if request.get("candidate_programs"):
+            fetched = (out / "card_revision_staging.txt").read_text(encoding="utf-8").strip()
+            if fetched != request["candidate_programs"]:
+                raise ValueError(f"DevLab measured {fetched} instead of the candidate programs {request['candidate_programs']}")
+        log = "" if request.get("candidate_programs") else (out / "build_staging.log").read_text(encoding="utf-8")
         needs = re.findall(r"serve with --memory_bytes=(\d+)", log)
         memory = int(needs[-1]) if needs else None
         dest = args.output / "package"
@@ -742,6 +763,8 @@ def main():
     plan.add_argument("--generator-revision", required=True)
     plan.add_argument("--device", choices=DEVICES, help="run one device for local diagnostics; by default plans both")
     plan.add_argument("--gufo-bundle-run")
+    plan.add_argument("--candidate-programs",
+                      help="ORG/NAME@SHA: qualify these published programs (with the kit's program fixes) instead of a rebuild")
     plan.add_argument("--output", required=True, type=Path)
     collect = actions.add_parser("collect")
     collect.add_argument("--plan", required=True, type=Path)

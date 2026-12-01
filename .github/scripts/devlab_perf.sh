@@ -42,6 +42,8 @@
 # Variant V: {"name": "card"}                                    the card's own programs, as published
 #            {"name": "fun", "card": "loom-fun/<repo>"}              another card's published programs next to this job's card (a Strix
 #                                                                    A/B of the staging package against the loom-fun one: ab / perf / textmatch)
+#            {"name": "y", "card": "ORG/REPO@REV", "program_fixes": true}   those published programs with the kit's fixes of programs
+#                                                                    it cannot regenerate (starter/vt_pages.py; out/program_fixes_y.log)
 #            {"name": "x", "build": {"ENV": "1"}, "build_args": [...], "ref": "origin/main",
 #             "execution": {"draft_depth": 3}, "double": ["llm_verify:g_head_mv", "*:g_mv_q8_0"]}
 #            "context": N: the served context of a reduced-context model on the R9700 (execution context_capacity / pool_capacity N;
@@ -451,6 +453,15 @@ for k in ("draft", "drafter", "assistant"):
         c[k]["gguf"] = par(c[k]["gguf"])
 json.dump(c, open(os.path.join(pkg, "llm_config.json"), "w"), indent=1)
 EOF
+  fi
+  # "program_fixes": true (a card variant): the kit's fixes of published programs it cannot regenerate (starter/vt_pages.py)
+  if [ "$(qv "$v" "print(bool(v.get('program_fixes')) and 'build' not in v)")" = True ]; then
+    for f in "$pkg"/program/llm.loom "$pkg"/program/*/llm.loom; do
+      [ -f "$f" ] || continue
+      rm -f "$f.fix"; "$T" "${KIT[$v]}/vt_pages.py" "$f" "$f.fix" | sed "s|^|${f#"$pkg"/}: |" >> "$out/program_fixes_$v.log" || exit 1
+      mv "$f.fix" "$f"
+    done
+    cat "$out/program_fixes_$v.log"
   fi
   # ablation: every kernel.launch in PROGRAM matching REGEX ("PROGRAM:REGEX", PROGRAM * = any) runs twice
   "$T" - "$pkg/program/llm.loom" "$(qv "$v" "print(json.dumps(v.get('double') or []))")" <<'EOF'
