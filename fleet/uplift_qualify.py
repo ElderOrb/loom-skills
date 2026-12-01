@@ -41,7 +41,8 @@ SDK = re.compile(r"(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\Z")
 THRESHOLD = 10
 # Drafting acceptance regresses only when it also falls by this many points: a relative threshold alone
 # flagged 0.007 -> 0.005 on a model whose drafter barely predicts anything (SDK 0.3.0 uplift, Laguna-XS-2.1).
-# A smaller drop (e.g. 0.25 -> 0.222) passes this row; decode throughput, gated separately, is the backstop.
+# A smaller drop (e.g. 0.25 -> 0.222) passes this row; decode throughput, gated separately, is the backstop. The spec
+# gate's own acceptance has no throughput row behind it and keeps the plain relative threshold.
 ACCEPTANCE_FLOOR = Decimal("0.03")
 JOB = "sdk-uplift"
 DEVICES = ("strix-halo", "radeon-r9700")
@@ -224,9 +225,8 @@ def job_document(request, model, cfg, info, lock, bundle_run=None, shared_preset
             presets[alternate] = execution
             model = {**model, "presets": {**model["presets"], alternate: {**next(iter(model["presets"].values())),
                                                                            "execution": execution}}}
-    if new_gpu:
-        # The budget the GPU is served (and published) with: the job's device budget, not build.py's native-context need.
-        request["served_memory_bytes"] = next((v for k, v in job.items() if k.startswith("memory_bytes_")), None)
+    # The budget a pool GPU is served (and published) with: the job's device budget, not build.py's native-context need.
+    request["served_memory_bytes"] = next((v for k, v in job.items() if k.startswith("memory_bytes_")), None)
     # A device preset another GPU of this uplift adds (a newly covered R9700): every GPU builds the same package.
     for name, execution in (shared_presets or {}).items():
         presets.setdefault(name, execution)
@@ -267,7 +267,7 @@ def job_document(request, model, cfg, info, lock, bundle_run=None, shared_preset
     if new_gpu:
         # No baseline on this GPU: measure the candidate alone (its own variants and steps).
         job["variants"] = [v for v in job["variants"] if v["name"] not in BASELINE_VARIANTS]
-        job["steps"] = [step for step in job["steps"] if step.split(":")[1] not in BASELINE_VARIANTS]
+        job["steps"] = [step for step in job["steps"] if not set(step.split(":")[1:2]) & BASELINE_VARIANTS]
     return document
 
 
@@ -285,7 +285,7 @@ def gate_row(old, new):
     return {"old": old, "new": new, "status": status}
 
 
-def metric_row(old, new, *, acceptance=False, required=True, baseline=True):
+def metric_row(old, new, *, acceptance=False, required=True, baseline=True, floor=True):
     valid = lambda value: type(value) in (int, float) and math.isfinite(value) and (
         0 <= value <= 1 if acceptance else value > 0
     )
@@ -303,7 +303,7 @@ def metric_row(old, new, *, acceptance=False, required=True, baseline=True):
         ratio = Decimal(str(new)) / Decimal(str(old))
         change = float((ratio - 1) * 100)
         status = "regression" if ratio <= Decimal(100 - THRESHOLD) / 100 else "pass"
-        if acceptance and Decimal(str(old)) - Decimal(str(new)) < ACCEPTANCE_FLOOR:
+        if acceptance and floor and Decimal(str(old)) - Decimal(str(new)) < ACCEPTANCE_FLOOR:
             status = "pass"
     return {"old": old, "new": new, "change_pct": change, "status": status}
 
@@ -409,9 +409,9 @@ def compare(request, out):
         if not (key.startswith("kernel:") and key not in old and new[key] in {"pass", "skip"})
     }
     baseline = request.get("mode") != "new"
-    if not baseline:   # no baseline: a skipped check is a skip, not missing evidence
-        for row in gates.values():
-            if row["new"] == "skip":
+    if not baseline:   # no baseline: an optional check that skipped is a skip; an expected one stays missing evidence
+        for key, row in gates.items():
+            if row["new"] == "skip" and key not in request["expected_gates"]:
                 row["status"] = "skip"
     for key in request["expected_gates"]:
         if (baseline and old.get(key) in {None, "skip"}) or new.get(key) is None:
@@ -442,7 +442,7 @@ def compare(request, out):
     spec = [gate_acceptance([out / f"gates_{variant}/gates_spec.log", out / f"gates_{variant}.out"])
             for variant in ("fun", "staging")]
     if request.get("expected_spec_acceptance") or any(value is not None for value in spec):
-        metrics["spec_acceptance"] = metric_row(*spec, acceptance=True, baseline=baseline)
+        metrics["spec_acceptance"] = metric_row(*spec, acceptance=True, baseline=baseline, floor=False)
     return summary["runner"], gates, metrics
 
 

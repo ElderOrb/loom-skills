@@ -81,11 +81,6 @@ def qualification_record(qualification):
     return record
 
 
-def not_added(report):
-    """A GPU the uplift tried to add (no baseline results) that failed: it blocks nothing and publishes no evidence."""
-    return report.get("verdict") == "fail" and report.get("mode") == "new"
-
-
 def validate_devices(qualification, digests):
     reports = qualification.get("device_results")
     if not isinstance(reports, dict) or set(reports) != set(QUALIFICATION_DEVICES):
@@ -108,8 +103,6 @@ def validate_devices(qualification, digests):
                     or (type(report.get("required_bytes")) is not int) == (not report.get("skip_reason")):
                 raise ValueError(f"{gpu}: a skipped GPU must carry only its required memory or its out-of-scope reason")
             continue
-        if not_added(report):
-            continue
         all_pass &= state == "pass"
         pair = [report.get(name) for name in PACKAGE_DIGESTS]
         if all(matches(r"[0-9a-f]{64}", digest) for digest in pair):
@@ -123,13 +116,12 @@ def validate_devices(qualification, digests):
             if state == "pass" and any(row["status"] in ("missing", "regression") for row in rows.values()):
                 raise ValueError(f"{gpu}: a passing report contains a regression or missing evidence")
     for group in ("gates", "metrics"):
-        expected = {f"{gpu}/{name}": row for gpu, report in reports.items() if not not_added(report)
-                    for name, row in report[group].items()}
+        expected = {f"{gpu}/{name}": row for gpu, report in reports.items() for name, row in report[group].items()}
         if qualification[group] != expected:
             raise ValueError(f"combined {group} does not match the device reports")
     if digests != (package_options[0] if package_options else [None, None]):
         raise ValueError("combined candidate must match the first available qualified package")
-    measured = sum(reports[gpu].get("verdict") != "skip" and not not_added(reports[gpu]) for gpu in QUALIFICATION_DEVICES)
+    measured = sum(reports[gpu].get("verdict") != "skip" for gpu in QUALIFICATION_DEVICES)
     common_pass = all_pass and measured > 0 and len(package_options) == measured and len(set(map(tuple, package_options))) == 1
     if (qualification["verdict"] == "pass") != common_pass:
         raise ValueError("publication requires both devices to pass the same candidate package")
@@ -185,7 +177,7 @@ class CardEvidenceError(ValueError):
 def restore_comparisons(old, info, record):
     """Keep independent engine measurements under the original run and date."""
     for gpu, report in record["device_results"].items():
-        if report.get("verdict") == "skip" or not_added(report):
+        if report.get("verdict") == "skip":
             continue
         dev = info["devices"].get(gpu, {})
         prior = old["devices"].get(gpu, {})
@@ -229,6 +221,23 @@ def restore_comparisons(old, info, record):
             raise ValueError(f"conflicting provenance for {source}")
 
 
+def pool_gpu_settings(record, model):
+    """make_info.py arguments for each qualified GPU with its own memory pool (the R9700): the context it served when its
+    preset holds less than the default preset's, and the budget it was served with."""
+    native = next(iter(model["presets"].values()))["execution"]["context_capacity"]
+    args = []
+    for gpu in QUALIFICATION_DEVICES:
+        report = record["device_results"][gpu]
+        if report.get("verdict") == "skip" or not card_lib.GPUS[gpu]["memory_bytes"]:
+            continue
+        context = (report.get("baseline_execution") or {}).get("context_capacity")
+        if context and context < native:
+            args.extend(["--served-context", f"{gpu}={context}"])
+        if report.get("served_memory_bytes"):
+            args.extend(["--gpu-memory", f"{gpu}={report['served_memory_bytes']}"])
+    return args
+
+
 def generate_info(api, out, record):
     old = card_lib.normalize(read_remote(api, record["baseline_repo"], "info.json", record["baseline_revision"]))
     # Keep device entries without attributing the baseline SDK's measurements to the new package.
@@ -249,7 +258,7 @@ def generate_info(api, out, record):
     evidence_files, memory = [], []
     for gpu in QUALIFICATION_DEVICES:
         report = record["device_results"][gpu]
-        if report.get("verdict") == "skip" or not_added(report) or any(report[name] != record[name] for name in PACKAGE_DIGESTS):
+        if report.get("verdict") == "skip" or any(report[name] != record[name] for name in PACKAGE_DIGESTS):
             continue
         evidence = out.parent / f"evidence-{gpu}.json"
         card_lib.write_json(evidence, candidate_evidence(report))
@@ -258,13 +267,7 @@ def generate_info(api, out, record):
             memory.append(report["memory_bytes"])
     if memory:
         args.extend(["--memory-bytes", max(memory)])
-    for gpu in QUALIFICATION_DEVICES:   # a newly covered pool GPU: the context and budget it was qualified at
-        report = record["device_results"][gpu]
-        if report.get("mode") == "new" and report.get("verdict") == "pass" and card_lib.GPUS[gpu]["memory_bytes"]:
-            if report.get("preset") != next(iter(card_lib.load_json(out / "model.json")["presets"])):   # reduced context
-                args.extend(["--served-context", f"{gpu}={report['baseline_execution']['context_capacity']}"])
-            if report.get("served_memory_bytes"):
-                args.extend(["--gpu-memory", f"{gpu}={report['served_memory_bytes']}"])
+    args.extend(pool_gpu_settings(record, card_lib.load_json(out / "model.json")))
     args.extend(["--evidence", *evidence_files])
     for gpu in QUALIFICATION_DEVICES:
         roof = references["devices"].get(gpu, {}).get("roofline") or {}
