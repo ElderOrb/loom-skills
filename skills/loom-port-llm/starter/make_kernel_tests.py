@@ -40,6 +40,7 @@ def q8_ref(xs):
 
 
 cfg = json.load(open(sys.argv[1])); out = sys.argv[2]; os.makedirs(out, exist_ok=True)
+def QS(c): return c.get("q_scale") or 1.0   # granite: the score scale folded into the stored queries (gen_llm.qk_rope)
 from formats import split_parts, SPLIT  # noqa: E402
 if (cfg.get("source") or {}).get("kind") == "safetensors":   # an HF checkpoint (inspect_safetensors.py): its own bytes, numpy references
     import st_tensors
@@ -542,7 +543,7 @@ for p, b_ in zip("qkv", (bq, bk, bv)):
 B_DECL = "".join(f'  %b{p} = check.file.read.npy path("b_{p}.npy") : tensor<{BW[p]}xf32>\n' for p in BIAS)
 B_ARGS = "".join(f", %b{p}" for p in BIAS)
 B_TYPES = "".join(f", tensor<{BW[p]}xf32>" for p in BIAS)
-qe = rope(norm(q + bq, qn) if cfg["qk_norm"] else q + bq)
+qe = QS(cfg) * rope(norm(q + bq, qn) if cfg["qk_norm"] else q + bq)
 info = np.zeros((t, 4), np.int32); info[:, 1] = pos
 for n, a in [("r_q", q.reshape(t, -1)), ("r_k", k.reshape(t, -1)), ("r_v", v.reshape(t, -1)), ("r_qn", qn.astype(np.float32)), ("r_kn", kn.astype(np.float32)), ("r_qe", qe.reshape(t, -1).astype(np.float32)), ("r_info", info), ("r_orig", np.zeros(64, np.int32))]: save(n, a)
 cases.append(f"""check.case public @qk_rope {{
@@ -686,6 +687,8 @@ if not _sc and os.environ.get("FINAL_SOFTCAP", "0") not in ("", "0"):   # gen_ll
 if _sc:
     _ls = cfg.get("logit_scale") or 1.0
     row = np.where(np.arange(CH * 128) < cfg["vocab"], _sc * np.tanh(lg[0] * (_ls / _sc)), lg[0])
+elif cfg.get("logit_divisor"):   # granite: the exported row is the logits divided by granite.logit_scale (padded columns stay)
+    row = np.where(np.arange(CH * 128) < cfg["vocab"], lg[0] / np.float32(cfg["logit_divisor"]), lg[0])
 else:
     row = lg[0]
 exp_out[region:region + CH * 128] = row
@@ -699,7 +702,7 @@ cases.append(f"""check.case public @logits_export {{
   %expect = check.file.read.npy path("lx_out.npy") : tensor<{exp_out.size}xf32>
   %out = check.generate.fill value(0.0) : tensor<{exp_out.size}xf32>
   kernel.launch @g_logits_export[%spans](%spans, %slots, %meta, %logits, %out) : [index](index, index, tensor<{lm.size}xi32>, tensor<{LS}x{CH * 128}xf32>, tensor<{exp_out.size}xf32>)
-  check.expect.close actual(%out) expected(%expect) atol({"1.0e-3" if _sc else "0.0"}) rtol({"1.0e-3" if _sc else "0.0"}) nan(different) : tensor<{exp_out.size}xf32>
+  check.expect.close actual(%out) expected(%expect) atol({"1.0e-3" if _sc or cfg.get("logit_divisor") else "0.0"}) rtol({"1.0e-3" if _sc or cfg.get("logit_divisor") else "0.0"}) nan(different) : tensor<{exp_out.size}xf32>
   check.return
 }}
 """)
@@ -735,7 +738,7 @@ pos = np.arange(t)
 gate_kind = cfg.get("attn_gate", False)
 q = rng.standard_normal((t, QH, D)).astype(np.float32); k = rng.standard_normal((t, KVH, D)).astype(np.float32)
 v = rng.standard_normal((t, KVH, D)).astype(np.float32); gate = rng.standard_normal((t, QH, D)).astype(np.float32)
-qr = rope(norm(q + bq, qn) if cfg["qk_norm"] else q + bq); kr = rope(norm(k + bk, kn) if cfg["qk_norm"] else k + bk)
+qr = QS(cfg) * rope(norm(q + bq, qn) if cfg["qk_norm"] else q + bq); kr = rope(norm(k + bk, kn) if cfg["qk_norm"] else k + bk)
 # the paged KV cache holds F16 K and V: with large biases (k up to |130|) their rounding moves the output past atol
 kr, vs = (a.astype(np.float16).astype(np.float32) for a in (kr, v + bv))
 att = np.zeros((t, QH, D))
@@ -849,6 +852,7 @@ def prefill_cont_case(li, p0, t, pad, tag, qscale=1.0):
     va = rng.standard_normal((n, KVH, D)).astype(np.float32)
     qr_ = norm(qa, qn_) if cfg["qk_norm"] else qa; kr_ = norm(ka, kn_) if cfg["qk_norm"] else ka
     if rp: qr_, kr_ = rope(qr_, at=allpos), rope(kr_, at=allpos)
+    qr_ = QS(cfg) * qr_   # the kernel scales the stored queries whether or not it rotates
     kf = kr_.astype(np.float16).astype(np.float64); vf = va.astype(np.float16).astype(np.float64)
     live = np.ones(t, bool); live[t - pad:] = False
     att = np.zeros((t, QH, D))
@@ -1797,6 +1801,7 @@ if os.environ.get("GEMM_TESTS", "1") == "1":
     pa_wn = (rng.standard_normal(H) * np.array([3e3])).astype(np.float32)
     def _rms(v, e): return v / np.sqrt((v.astype(np.float64) ** 2).mean(-1, keepdims=True) + e)
     pa_r = (_rms(pa_y, cfg.get("post_norm_eps", 1e-8)) * pa_wp) if cfg.get("post_norms") else pa_y
+    pa_r = pa_r * (cfg.get("residual_scale") or 1.0)   # granite: the branch is scaled before it joins the residual
     pa_xe = (pa_x + pa_r).astype(np.float32)
     pa_h = (_rms(pa_xe, eps) * pa_wn).astype(np.float32)
     pa_e = np.clip(np.frexp(np.abs(pa_h).max(1))[1] - 1 - 13, 0, 100)

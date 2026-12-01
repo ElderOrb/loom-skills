@@ -128,10 +128,14 @@ if _SC:  # sampling sees llama.cpp's logits: softcap * tanh(scale * z / softcap)
                      f"            %sc_cap = scalar.constant {float(_SC)} : f32\n            %sc_v = scalar.mulf %sc_t, %sc_cap : f32\n"
                      f"            view.store %sc_v, %cand_v[%rr] : f32, view<64xf32>")
     SOFTCAP_STORE = f"            %sc_k = scalar.constant {float(_LS) / float(_SC)} : f32\n" + SOFTCAP_STORE
+elif CFG.get("logit_divisor"):   # granite: llama.cpp divides the logits by granite.logit_scale (argmax unaffected)
+    SOFTCAP_STORE = (f"            %ld_k = scalar.constant {1.0 / float(CFG['logit_divisor'])!r} : f32\n            %ld_v = scalar.mulf %best, %ld_k : f32\n"
+                     "            view.store %ld_v, %cand_v[%rr] : f32, view<64xf32>")
 else:
     SOFTCAP_STORE = "            view.store %best, %cand_v[%rr] : f32, view<64xf32>"
 EPS = CFG["rms_eps"]
 QK_NORM = CFG.get("qk_norm", False)
+Q_SCALE = CFG.get("q_scale")              # granite: attention.scale instead of 1/sqrt(head_dim), as a factor on the stored queries (None: 1/sqrt(head_dim))
 # Attention projection biases (qwen2: q, k, v; inspect_gguf.py lists them): g_qk_rope_store adds each as it reads the
 # projection, before the QK norm and RoPE, so every producer (decode matvecs, prefill GEMMs, verify) gets them.
 QKV_BIAS = [p for p in ("q", "k", "v") if p in (CFG.get("attn_bias") or [])]
@@ -1540,6 +1544,13 @@ _EN = """  %squares = vector.mulf %values, %values : vector<32xf32>
   %inverses = vector.splat %inverse : vector<32xf32>
   %normalized = vector.mulf %values, %inverses : vector<32xf32>
 """.replace("{H}", str(H))
+# granite residual_scale: each branch (attention output, FFN output) is scaled before it joins the residual stream; every residual add
+# goes through g_post_add_norm (and the variants derived from its text), so that kernel carries the scale. The fused variants that move
+# the add elsewhere (resid_epi, gen_pstep) are off for such a model.
+RES_SCALE = CFG.get("residual_scale")
+RES_SCALE_ADD = ((f"    %res_scale = scalar.constant {float(RES_SCALE)!r} : f32\n    %res_scale_v = vector.splat %res_scale : vector<32xf32>\n"
+                  "    %r_scaled = vector.mulf %r, %res_scale_v : vector<32xf32>\n    %sum = vector.addf %xv, %r_scaled : vector<32xf32>")
+                 if RES_SCALE else "    %sum = vector.addf %xv, %r : vector<32xf32>")
 _ES = CFG.get("embed_scale")  # e.g. sqrt(hidden) for Gemma
 EMBED_PRE = (_EN if EMBED_NORM else
              (f"  %escale = vector.splat {'%'}escale_s : vector<32xf32>\n  %normalized = vector.mulf %values, %escale : vector<32xf32>\n" if _ES else
@@ -1813,7 +1824,7 @@ kernel.def export("g_post_add_norm") @g_post_add_norm(%tokens: index) {{
     %wp = vector.load %w_post_view[%bl, %c0] : view<{HG}x32xf32> -> vector<32xf32>
 {"    %yn = vector.mulf %yv, %yinvs : vector<32xf32>" if POST_NORM else "    %yn = vector.addf %yv, %zero32 : vector<32xf32>"}
 {"    %r = vector.mulf %yn, %wp : vector<32xf32>" if POST_NORM else "    %r = vector.addf %yn, %zero32 : vector<32xf32>"}
-    %sum = vector.addf %xv, %r : vector<32xf32>
+{RES_SCALE_ADD}
     vector.store %sum, %x_view[%token, %bl, %c0] : vector<32xf32>, view<[%tokens]x{HG}x32xf32>
     scf.yield %sum : vector<32xf32>
   }} else {{
@@ -2243,7 +2254,7 @@ def qg_split(text):
 
 def resid_epi_on():
     """RESID_EPI (choice prefill.fuse.resid_epi): the residual add of whole 256-row epochs in the output GEMM's epilogue (see resid_epi)."""
-    return (os.environ.get("RESID_EPI", "0").strip().lower() not in ("", "0", "false", "no", "off")) and not POST_NORM and not MOE
+    return (os.environ.get("RESID_EPI", "0").strip().lower() not in ("", "0", "false", "no", "off")) and not POST_NORM and not MOE and not RES_SCALE
 
 
 def add_norm_rs(noh):
@@ -2824,8 +2835,8 @@ def qk_rope(rd=None, theta=None, name="g_qk_rope_store", factors=FREQ_FACTORS, y
     keys/values stored to the paged F16 KV planes: one 256-lane workgroup per
     token. Lane l of a wave owns D/32 of a head's dims: NeoX: l, l+32, ...
     with rotary pairs (d, d + RD/2) over the first RD (rope_dims) dims and the
-    rest passed through; interleaved ("norm", D = 128 only): 4l..4l+3 with
-    pairs (0,1),(2,3). Each pair's angle is computed once for every head. rd / theta / name / factors / yarn:
+    rest passed through; interleaved ("norm", D = 128: 4l..4l+3 with
+    pairs (0,1),(2,3); D = 64: 2l, 2l+1). Each pair's angle is computed once for every head. rd / theta / name / factors / yarn:
     another rotary width, base, kernel name, frequency factors and YaRN block (cfg rope_scaling; None: none) for
     layers with their own RoPE (sliding layers, qk_rope_swa)."""
     rd, theta = rd or RD, theta or THETA
@@ -2838,11 +2849,16 @@ def qk_rope(rd=None, theta=None, name="g_qk_rope_store", factors=FREQ_FACTORS, y
         pairs = [(j, j + half, j) for j in range(half)]
         ln_scale = 2.0 * math.log(theta) / rd   # angle = position * exp(-d * 2 ln(theta) / RD)
     else:
-        assert D == 128 and rd == 128, "interleaved RoPE is implemented for head_dim 128"
-        dims = ["%e0", "%e1", "%e2", "%e3"]
-        dim_defs = "  %c1 = index.constant 1 : index\n  %e0 = index.mul %lane, %c4 : index\n  %e1 = index.add %e0, %c1 : index\n  %e2 = index.add %e0, %c2 : index\n  %e3 = index.add %e0, %c3 : index\n  %f0 = index.mul %lane, %c2 : index\n  %f1 = index.add %f0, %c1 : index\n"
-        freq_idx = ["%f0", "%f1"]; pairs = [(0, 1, 0), (2, 3, 1)]
-        ln_scale = math.log(theta) / 64.0
+        assert D in (64, 128) and rd == D, "interleaved RoPE is implemented for head_dim 64 and 128"
+        if D == 128:
+            dims = ["%e0", "%e1", "%e2", "%e3"]
+            dim_defs = "  %c1 = index.constant 1 : index\n  %e0 = index.mul %lane, %c4 : index\n  %e1 = index.add %e0, %c1 : index\n  %e2 = index.add %e0, %c2 : index\n  %e3 = index.add %e0, %c3 : index\n  %f0 = index.mul %lane, %c2 : index\n  %f1 = index.add %f0, %c1 : index\n"
+            freq_idx = ["%f0", "%f1"]; pairs = [(0, 1, 0), (2, 3, 1)]
+        else:   # head_dim 64: a lane owns the pair (2l, 2l + 1), frequency index l
+            dims = ["%e0", "%e1"]
+            dim_defs = "  %c1 = index.constant 1 : index\n  %e0 = index.mul %lane, %c2 : index\n  %e1 = index.add %e0, %c1 : index\n"
+            freq_idx = ["%lane"]; pairs = [(0, 1, 0)]
+        ln_scale = 2.0 * math.log(theta) / D
     yt = ", ".join(["f32"] * n)
     xs = ", ".join(f"%x{i}" for i in range(n))
     t = [f"""
@@ -2973,8 +2989,12 @@ kernel.def export("{name}") @{name}(%tokens: index) {{
             t.append(f"    %r{i} = scalar.addf %n{i}, %zero_f : f32")
     t.append(f"""    scf.if %is_query {{
       %qh = index.assume %bh [range(%bh, 0, {QH - 1})] : index""")
+    if Q_SCALE:   # the score scale folded into Q (cfg q_scale = attention.scale * sqrt(head_dim)): K is stored as is
+        t.append(f"      %q_scale = scalar.constant {float(Q_SCALE)!r} : f32")
     for i in range(n):
-        t.append(f"      view.store %r{i}, %q_view[%token, %qh, {dims[i]}] : f32, view<[%tokens]x{QH}x{D}xf32>")
+        if Q_SCALE:
+            t.append(f"      %rq{i} = scalar.mulf %r{i}, %q_scale : f32")
+        t.append(f"      view.store %{'rq' if Q_SCALE else 'r'}{i}, %q_view[%token, %qh, {dims[i]}] : f32, view<[%tokens]x{QH}x{D}xf32>")
     t.append(f"""    }} else {{
       scf.if %live {{
         %kh = index.assume %kvh_value [range(%kvh_value, 0, {KVH - 1})] : index
@@ -4663,7 +4683,10 @@ def logits_export():
               f"      %sc_d = scalar.addf %sc_e, %sc_one : f32\n      %sc_q = scalar.divf %sc_two, %sc_d : f32\n      %sc_t = scalar.subf %sc_one, %sc_q : f32\n"
               f"      %sc_cap = scalar.constant {float(_SC)} : f32\n      %sc_v = scalar.mulf %sc_t, %sc_cap : f32\n"
               f"      %in_vocab = index.cmp ult, %column, %vocab : index\n      %value = scf.select %in_vocab, %sc_v, %x : f32\n")
-    value = "%value" if _SC else "%x"
+    if not _SC and CFG.get("logit_divisor"):   # granite: the exported row is the divided logits the sampler's candidates see
+        sc = (f"      %ld_k = scalar.constant {1.0 / float(CFG['logit_divisor'])!r} : f32\n      %ld_v = scalar.mulf %x, %ld_k : f32\n"
+              f"      %in_vocab = index.cmp ult, %column, %vocab : index\n      %value = scf.select %in_vocab, %ld_v, %x : f32\n")
+    value = "%value" if sc else "%x"
     return f"""
 kernel.def export("g_logits_export") @g_logits_export(%spans: index) {{
   %c1 = index.constant 1 : index
@@ -6491,6 +6514,7 @@ if __name__ == "__main__":
     if os.environ.get("GDN_NORM_RS", "1") == "1" and RECUR:
         program, _fused = fuse_gdn_norm_row_scale(program)
         COMMON += _fused
+    assert not (RES_SCALE and os.environ.get("VERIFY_FUSE", "") in ("swq", "swqn", "full")), "residual_scale: the fused verify layers (gen_pstep) add the branch unscaled"
     if os.environ.get("VERIFY_FUSE", "") in ("swq", "swqn", "full") and spec_kernels and USED_MVQ:   # choice decode.verify.fuse (gen_pstep.py): fused layers for 2-4 token epochs
         import gen_pstep
         def _pz_src(name):

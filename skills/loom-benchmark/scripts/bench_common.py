@@ -179,7 +179,7 @@ class Package:
         reasoning = message.get("reasoning_content")
         content = message.get("content") or ""
         calls = chat_probe.render_calls(c, message.get("tool_calls") or [])   # wraps pythonic call lists
-        answer = content + (c["content_call_separator"] if content and calls else "") + calls
+        answer = content + (c["content_call_separator"] if content and calls else c.get("call_lead", "") if calls else "") + calls
         if not (c.get("starts_in_reasoning") and on):
             return answer
         end = c.get("think_end", "</think>")

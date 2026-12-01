@@ -66,7 +66,9 @@ card=$WORK/_card_$(echo "$repo" | tr "/" "_"); rev=$(curl -fsS --retry 3 "https:
 base=https://huggingface.co/$repo/resolve/$rev
 if [ "$rev" = main ] || [ "$(cat "$card/.fetched" 2>/dev/null)" != "$rev" ]; then
   step "fetch $repo"; rm -rf "$card"
-  HF_HOME="$WORK/hf-home" HF_HUB_CACHE="$WORK/hf-home/hub" "$root/.venv/bin/loom-fetch" "$base/model.json" --no-input --materialize=copy --cache "$WORK/fetch-cache" --output="$card" || { echo "FAIL: loom-fetch"; exit 1; }
+  # a card with several presets (chat, chat-r9700, ...) needs one named: the first, as devlab_perf.sh does
+  pf=$(curl -fsSL --retry 3 "$base/model.json" | python3 -c "import json,sys; p=list(json.load(sys.stdin)['presets']); print('--preset=' + p[0] if len(p) > 1 else '')")
+  HF_HOME="$WORK/hf-home" HF_HUB_CACHE="$WORK/hf-home/hub" "$root/.venv/bin/loom-fetch" "$base/model.json" $pf --no-input --materialize=copy --cache "$WORK/fetch-cache" --output="$card" || { echo "FAIL: loom-fetch"; exit 1; }
   curl -fsSL --retry 3 "$base/llm_config.json" -o "$card/llm_config.json" || exit 1
   rm -rf "$WORK/fetch-cache" "$WORK/hf-home"; echo "$rev" > "$card/.fetched"
 fi

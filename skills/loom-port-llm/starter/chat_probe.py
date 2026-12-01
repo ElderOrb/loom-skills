@@ -584,6 +584,7 @@ def derive(template_text, bos="", eos=""):
         at = two.index(chat["assistant_prefix"], two.index("USERPROBE1")) + len(chat["assistant_prefix"])
         two = two[:at] + "ASSTPROBE1" + two[at:]
         notes.append("an assistant turn with tool calls renders no content")
+    pre_asst = two[:two.index("ASSTPROBE1")]   # up to the content: the turn's prefix and think framing
     turn = two[two.index("ASSTPROBE1"):]
     if "get_weather(city=" in turn:
         # Pythonic calls (LFM2): <|tool_call_start|>[f(a='x', b=3), g()]<|tool_call_end|>
@@ -637,6 +638,21 @@ def derive(template_text, bos="", eos=""):
         start2 = two.index("<tool_call>", end1)
         chat["call_separator"] = two[end1:start2]
         end2 = two.index("</tool_call>", start2) + len("</tool_call>")
+    if not chat.get("calls_drop_content"):
+        # A turn with calls and EMPTY content (the agent loop): a template that frames the content slot itself (Granite: the
+        # content's own "\n" before <tool_call>) still prints that framing, so the calls start after call_lead, not at
+        # the content's end. Present only when the empty turn has text between its prefix and the first call.
+        try:
+            empty = T.render([{"role": "user", "content": "USERPROBE1"}, calls_msg("", [CALL1]),
+                              {"role": "tool", "tool_call_id": "call_0", "content": "TOOLPROBE1"}], tools=TOOLS)
+        except ProbeError:
+            empty = ""
+        marker = (chat["calls_open"] if chat["call_format"] == "pythonic"
+                  else '{"name": "get_weather"' if chat["call_format"] == "json" else "<tool_call>")
+        at = empty.find(marker, len(pre_asst)) if empty.startswith(pre_asst) and marker else -1
+        if at > len(pre_asst) and not empty[len(pre_asst):at].strip():   # whitespace only: tags there are the think framing's
+            chat["call_lead"] = empty[len(pre_asst):at]
+            notes.append(f"an assistant turn with calls and no content prints {chat['call_lead']!r} before the calls (call_lead)")
     after_calls = two[end2:]
     if not after_calls.startswith(asst_suffix(chat)):
         raise ProbeError(f"assistant turn with calls is not closed by the suffix: {after_calls[:80]!r}")
@@ -662,6 +678,35 @@ def derive(template_text, bos="", eos=""):
     chat["tool_item_prefix"], chat["tool_item_suffix"] = item_prefix, item_suffix
     chat["tool_turn_suffix"] = post[len(item_suffix):]
     chat["terminal"] = asst_suffix(chat).strip() or asst_suffix(chat)
+    # A template that indents string content but prints list content (text parts) bare (Granite: the render_content macro):
+    # the part-list turn takes the role prefix without that trailing whitespace (user_prefix_parts / assistant_prefix_parts).
+    # Present only when the list render differs; llama.cpp renders text-only part lists the same way.
+    def parts_prefix(conv, role_prefix, probe):
+        listed = [dict(m, content=[{"type": "text", "text": m["content"]}]) if m.get("probe") else m for m in conv]
+        plain = [{k: v for k, v in m.items() if k != "probe"} for m in conv]
+        listed = [{k: v for k, v in m.items() if k != "probe"} for m in listed]
+        try:
+            s_, l_ = T.render(plain), T.render(listed)
+        except Exception:   # a template that does not take part lists (ProbeError, or a Jinja TypeError on its string concatenation)
+            return None
+        i, j = s_.find(probe), l_.find(probe)
+        if i < 0 or j < 0 or i <= j or s_[i:] != l_[j:]:
+            return None
+        ws = s_[:i][j:]
+        if l_[:j] + ws != s_[:i] or ws.strip() or not role_prefix.endswith(ws):
+            return None
+        return role_prefix[:len(role_prefix) - len(ws)]
+    try:
+        up = parts_prefix([{"role": "user", "content": "LISTPROBE", "probe": True}], chat["user_prefix"], "LISTPROBE")
+        ap = parts_prefix([{"role": "user", "content": "USERPROBE1"}, {"role": "assistant", "content": "LISTPROBE", "probe": True},
+                           {"role": "user", "content": "USERPROBE2"}], chat["assistant_prefix"], "LISTPROBE")
+    except Exception:
+        up = ap = None
+    if up is not None and up != chat["user_prefix"]:
+        chat["user_prefix_parts"] = up
+        if ap is not None and ap != chat["assistant_prefix"]:
+            chat["assistant_prefix_parts"] = ap
+        notes.append(f"text-part list content renders without the content indentation (user_prefix_parts {up!r})")
     return chat, notes
 
 
@@ -715,7 +760,10 @@ def simulate(chat, messages, tools=None, gen=False, enable_thinking=None, reason
     prior = None
     last_query = max([i for i, m in enumerate(messages) if m["role"] == "user"], default=-1)
     for i, m in enumerate(messages):
-        role, text = m["role"], trim(m.get("content") or "")
+        listed = isinstance(m.get("content"), list)   # text parts: concatenated, and (user_prefix_parts) printed without the indentation
+        role, text = m["role"], trim("".join(c.get("text", "") for c in m["content"]) if listed else (m.get("content") or ""))
+        user_prefix = chat.get("user_prefix_parts", chat["user_prefix"]) if listed else chat["user_prefix"]
+        assistant_prefix = chat.get("assistant_prefix_parts", chat["assistant_prefix"]) if listed else chat["assistant_prefix"]
         if prior == "tool" and role != "tool":
             out += chat["tool_turn_suffix"]
         if role == "system" and i == 0 and (tools or instr or preamble or system_lead or folded) and first_system:
@@ -739,10 +787,10 @@ def simulate(chat, messages, tools=None, gen=False, enable_thinking=None, reason
                 think = chat["think_open"] + chat["think_close"]
             calls = render_calls(chat, m.get("tool_calls") or [])
             text = "" if calls and chat.get("calls_drop_content") else text
-            sep = chat["content_call_separator"] if text and calls else ""
-            out += chat["assistant_prefix"] + think + text + sep + calls + asst_suffix(chat)
+            sep = chat["content_call_separator"] if text and calls else (chat.get("call_lead", "") if calls else "")
+            out += assistant_prefix + think + text + sep + calls + asst_suffix(chat)
         elif role == "user":
-            out += chat["user_prefix"] + text + chat["suffix"]
+            out += user_prefix + text + chat["suffix"]
         else:
             out += chat["system_prefix"] + text + sys_suffix(chat)
         prior = role
@@ -863,6 +911,10 @@ def verify(template_text, chat, bos="", eos=""):
         [("typed arguments", [{"role": "user", "content": "Typed"}, calls_msg("", [TYPED_CALL]),
                               {"role": "tool", "tool_call_id": "call_0", "content": 'say "hi"\n\tback\\slash é'}], TOOLS)] \
         if chat["call_format"] == "json" else []
+    if chat.get("user_prefix_parts") is not None:   # text-part list content (derive found it prints bare)
+        extra.append(("part-list content", [{"role": "user", "content": [{"type": "text", "text": "Look at"}, {"type": "text", "text": " this"}]},
+                                            {"role": "assistant", "content": [{"type": "text", "text": "Seen."}]},
+                                            {"role": "user", "content": [{"type": "text", "text": "And?"}]}], None))
     if chat.get("tools_format") == "xml":
         extra.append(("typed tool declarations", [{"role": "user", "content": "Edit it"}], TYPED_TOOLS))
     for name, msgs, tools in CONVERSATIONS + extra:
@@ -907,7 +959,7 @@ def raw_alternatives(chat, message, finished, thinking=None, prompt=None):
     if not (calls and chat.get("call_prefix_token")):
         return []
     content = message.get("content") or ""
-    base = content + (chat["content_call_separator"] if content else "") + calls
+    base = content + (chat["content_call_separator"] if content else chat.get("call_lead", "")) + calls
     return [base, content + chat["call_prefix_token"] + calls]
 
 

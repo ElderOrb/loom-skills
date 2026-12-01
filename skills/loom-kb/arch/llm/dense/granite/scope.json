@@ -1,0 +1,11 @@
+{
+ "scope": "arch/llm/dense/granite",
+ "match": {
+  "arch": [
+   "granite"
+  ]
+ },
+ "owner": "kb",
+ "facets": [],
+ "choices": []
+}
