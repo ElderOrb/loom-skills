@@ -22,6 +22,12 @@ for D, NH, qs, ks, nseg in [(72, 16, 100, 100, 3), (64, 18, 16, 16, 5), (64, 18,
     q = rng.standard_normal((qs * nseg, E)).astype(np.float32); k = rng.standard_normal((ks * nseg, E)).astype(np.float32); v = rng.standard_normal((ks * nseg, E)).astype(np.float32)
     c = V.Case(f"t_{nm}", d); tn = c.lit(qs * nseg); g = c.lit(24); o = c.out((qs * nseg, E))
     c.launch(nm, [tn], [tn, g, c.arr(q), c.arr(k), c.arr(v), o]); c.expect(o, attn_seg(q, k, v, D, NH, qs, ks), 1e-4, 1e-3); cases.append(c)
+# the workgroup-memory variant for long segments (the SigLIP tiles)
+for D, NH, qs, nseg in [(72, 16, 128, 3), (64, 4, 64, 2)]:
+    nm = add(G.attention_seg_lds(D, NH, D * NH, D ** -0.5, qs, qs)); E = D * NH
+    q, k, v = (rng.standard_normal((qs * nseg, E)).astype(np.float32) for _ in range(3))
+    c = V.Case(f"t_{nm}", d); tn = c.lit(qs * nseg); g = c.lit(24); o = c.out((qs * nseg, E))
+    c.launch(nm, [tn], [tn, g, c.arr(q), c.arr(k), c.arr(v), o]); c.expect(o, attn_seg(q, k, v, D, NH, qs, qs), 1e-4, 1e-3); cases.append(c)
 E = 96
 # per-tile positions
 nm = add(G.pos_tile(E, 36)); n = 36 * 3 + 0

@@ -1064,6 +1064,136 @@ def shuffle(E, m):
 }
 ''', NAME=name, E=E, M=m, MM=MM, EO=E * MM, MAXROWS=MAXROWS)
 
+def attention_seg_lds(D, NH, S, scale, qseg, kseg, QB=64, KB=32):
+    """attention(..., qseg, kseg) for long segments (granite4_vision: 576-patch tiles): a workgroup of QB lanes takes QB
+    queries of one segment and one head (a query per lane), and the segment's keys and values pass through workgroup
+    memory KB at a time, so every K/V row is read once per QB queries instead of once per query. Same launch ABI;
+    qseg must be a multiple of QB and kseg of KB. Head rows are read in 8-wide chunks (any D multiple of 8)."""
+    assert D % 8 == 0 and qseg % QB == 0 and kseg % KB == 0
+    G = D // 8; NV = KB * G
+    name = f"v_attn_{D}x{NH}_s{S}_seg{qseg}x{kseg}_lds{QB}x{KB}"
+    L = [T('''kernel.def export("$NAME") @$NAME(%tokens: index) {
+  %c1 = index.constant 1 : index
+  %cqb = index.constant $QB : index
+  %cqm = index.constant $QBM1 : index
+  %t_up = index.add %tokens, %cqm : index
+  %blocks = index.div %t_up, %cqb : index
+  %heads = index.constant $NH : index
+  kernel.launch.config workgroups(%blocks, %heads, %c1) workgroup_size(%cqb, %c1, %c1) : index
+} launch(%tokens_arg: index, %gw_arg: index, %q: buffer, %k: buffer, %v: buffer, %o: buffer) {
+  %tokens = index.assume %tokens_arg [range(%tokens_arg, 1, $MAXROWS)] : index
+  %blk = kernel.workgroup.id<x> : index
+  %h_id = kernel.workgroup.id<y> : index
+  %h = index.assume %h_id [range(%h_id, 0, $NHM1)] : index
+  %lid = kernel.workitem.id<x> : index
+  %lane = index.assume %lid [range(%lid, 0, $QBM1)] : index
+  %zero = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %cqb = index.constant $QB : index
+  %ckb = index.constant $KB : index
+  %cG = index.constant $G : index
+  %c8 = index.constant 8 : index
+  %cD = index.constant $D : index
+  %cqs = index.constant $QSEG : index
+  %cks = index.constant $KSEG : index
+  %cnv = index.constant $NV : index
+  %zf = scalar.constant 0.0 : f32
+  %neg_big = scalar.constant -3.0e38 : f32
+  %scale = scalar.constant $SCALE : f32
+  %scv = vector.splat %scale : vector<8xf32>
+  %zero8 = vector.splatf 0.0 : vector<8xf32>
+  %qbase = index.mul %blk, %cqb : index
+  %t0 = index.add %qbase, %lane : index
+  %live = index.cmp ult, %t0, %tokens : index
+  %t1 = scf.select %live, %t0, %c0 : index
+  %t = index.assume %t1 [lt(%t1, %tokens)] : index
+  %seg = index.div %qbase, %cqs : index
+  %kbeg = index.mul %seg, %cks : index
+  %qs_m1 = index.constant $QSEGM1 : index
+  %nseg0 = index.add %tokens, %qs_m1 : index
+  %nseg = index.div %nseg0, %cqs : index
+  %kvn0 = index.mul %nseg, %cks : index
+  %kvn = index.assume %kvn0 [range(%kvn0, 1, $KVMAX)] : index
+  %hcol = index.mul %h, %cD : index
+  %qv = buffer.view %q[%zero] : buffer -> view<[%tokens]x$Sxf32>
+  %kv = buffer.view %k[%zero] : buffer -> view<[%kvn]x$Sxf32>
+  %vv = buffer.view %v[%zero] : buffer -> view<[%kvn]x$Sxf32>
+  %ks_bytes = index.constant $TB : offset
+  %kst_b = buffer.alloca<workgroup> align(16) %ks_bytes : buffer
+  %vst_b = buffer.alloca<workgroup> align(16) %ks_bytes : buffer
+  %kst = buffer.view %kst_b[%zero] : buffer -> view<$KBx$Dxf32>
+  %vst = buffer.view %vst_b[%zero] : buffer -> view<$KBx$Dxf32>''', NAME=name, QB=QB, QBM1=QB - 1, NH=NH, NHM1=NH - 1, MAXROWS=MAXROWS, KB=KB, G=G, D=D,
+           QSEG=qseg, QSEGM1=qseg - 1, KSEG=kseg, NV=NV, SCALE=repr(float(scale)), KVMAX=MAXROWS * 8, S=S, TB=KB * D * 4)]
+    for g in range(G):
+        L.append(f'''  %qc{g}r = index.constant {8 * g} : index
+  %qc{g}a = index.add %hcol, %qc{g}r : index
+  %qc{g} = index.assume %qc{g}a [range(%qc{g}a, 0, {S - 8})] : index
+  %qr{g} = vector.load %qv[%t, %qc{g}] : view<[%tokens]x{S}xf32> -> vector<8xf32>
+  %q{g} = vector.mulf %qr{g}, %scv : vector<8xf32>''')
+    accs = [f"%acc{g}" for g in range(G)]; vt = ", ".join(["vector<8xf32>"] * G)
+    res = "f32, f32, " + vt
+    L.append(f'''  %m_l, %l_l, {", ".join(a + "_o" for a in accs)} = scf.for %kc = [%c0 to %cks step %ckb](%m_c = %neg_big : f32, %l_c = %zf : f32, {", ".join(a + "_c = %zero8 : vector<8xf32>" for a in accs)}) -> ({res}) {{
+    scf.for %i = [%lane to %cnv step %cqb] {{
+      %bi = index.assume %i [lt(%i, %cnv)] : index
+      %row = index.div %bi, %cG : index
+      %brow = index.assume %row [lt(%row, %ckb)] : index
+      %gg = index.rem %bi, %cG : index
+      %col0 = index.mul %gg, %c8 : index
+      %col = index.assume %col0 [range(%col0, 0, {D - 8})] : index
+      %sr0 = index.add %kbeg, %kc : index
+      %sr1 = index.add %sr0, %brow : index
+      %sr = index.assume %sr1 [lt(%sr1, %kvn)] : index
+      %sc0 = index.add %hcol, %col : index
+      %scl = index.assume %sc0 [range(%sc0, 0, {S - 8})] : index
+      %kx = vector.load %kv[%sr, %scl] : view<[%kvn]x{S}xf32> -> vector<8xf32>
+      %vx = vector.load %vv[%sr, %scl] : view<[%kvn]x{S}xf32> -> vector<8xf32>
+      vector.store %kx, %kst[%brow, %col] : vector<8xf32>, view<{KB}x{D}xf32>
+      vector.store %vx, %vst[%brow, %col] : vector<8xf32>, view<{KB}x{D}xf32>
+    }}
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    %m_n, %l_n, {", ".join(a + "_n" for a in accs)} = scf.for %j = [%c0 to %ckb step %c1](%m_i = %m_c : f32, %l_i = %l_c : f32, {", ".join(a + "_i = " + a + "_c : vector<8xf32>" for a in accs)}) -> ({res}) {{
+      %bj = index.assume %j [lt(%j, %ckb)] : index''')
+    for g in range(G):
+        L.append(f'''      %kcol{g} = index.constant {8 * g} : index
+      %kr{g} = vector.load %kst[%bj, %kcol{g}] : view<{KB}x{D}xf32> -> vector<8xf32>
+      %pd{g} = vector.mulf %q{g}, %kr{g} : vector<8xf32>
+      %ps{g} = vector.reduce<addf> %pd{g}, %zf : vector<8xf32>, f32''')
+    ssum = "%ps0"
+    for g in range(1, G):
+        L.append(f"      %ss{g} = scalar.addf {ssum}, %ps{g} : f32"); ssum = f"%ss{g}"
+    L.append(f'''      %s = scalar.addf {ssum}, %zf : f32
+      %mx = scalar.maxnumf %m_i, %s : f32
+      %dm = scalar.subf %m_i, %mx : f32
+      %corr = scalar.expf<afn> %dm : f32
+      %ds = scalar.subf %s, %mx : f32
+      %p = scalar.expf<afn> %ds : f32
+      %lc = scalar.mulf %l_i, %corr : f32
+      %ln = scalar.addf %lc, %p : f32
+      %corrv = vector.splat %corr : vector<8xf32>
+      %pv = vector.splat %p : vector<8xf32>''')
+    for g in range(G):
+        L.append(f'''      %vr{g} = vector.load %vst[%bj, %kcol{g}] : view<{KB}x{D}xf32> -> vector<8xf32>
+      %ac{g} = vector.mulf %acc{g}_i, %corrv : vector<8xf32>
+      %an{g} = vector.fmaf %vr{g}, %pv, %ac{g} : vector<8xf32>''')
+    L.append(f'''      scf.yield %mx, %ln, {", ".join(f"%an{g}" for g in range(G))} : {res}
+    }}
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    scf.yield %m_n, %l_n, {", ".join(a + "_n" for a in accs)} : {res}
+  }}
+  %one = scalar.constant 1.0 : f32
+  %invl = scalar.divf %one, %l_l : f32
+  %invv = vector.splat %invl : vector<8xf32>
+  %ov = buffer.view %o[%zero] : buffer -> view<[%tokens]x{D * NH}xf32>
+  scf.if %live {{''')
+    for g in range(G):
+        L.append(f'''    %oc{g}a = index.add %hcol, %qc{g}r : index
+    %oc{g} = index.assume %oc{g}a [range(%oc{g}a, 0, {D * NH - 8})] : index
+    %res{g} = vector.mulf %acc{g}_o, %invv : vector<8xf32>
+    vector.store %res{g}, %ov[%t, %oc{g}] : vector<8xf32>, view<[%tokens]x{D * NH}xf32>''')
+    L.append("  }\n  kernel.return\n}\n")
+    return name, "\n".join(L)
+
 def place_cols(N, NT, off):
     """y[r, off + c] = x[r, c] for x [rows, N] and y [rows, NT]: one projection into its slice of a wider output row
     (Qwen3-VL DeepStack: the main projection followed by one per deepstack layer)."""
