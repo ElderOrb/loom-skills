@@ -466,6 +466,8 @@ class GpuCoverageTests(unittest.TestCase):
         script = (ROOT / ".github/scripts/devlab_perf.sh").read_text()
         self.assertIn('seedargs=(--seed "uplift-${p3:-short}-${pseeds[$skey]}-$i")', script)
         self.assertNotIn("--decode-32k-tokens 512", script)
+        # Seeded prefill prompts of different sizes must not share a prefix (doc(1000) is a prefix of doc(2000)).
+        self.assertIn('f"[{nonce} {n} {i} ', text)
 
 if __name__ == "__main__":
     unittest.main()
