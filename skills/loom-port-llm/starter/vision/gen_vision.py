@@ -426,6 +426,15 @@ def gemm_edge(fmt, K, N):
 ''')
     return name, _rdna4.with_twins(s)
 
+def gemm_tile(fmt, K, N, rows_tile):
+    """gen_gemm's 128-row (128 x 128 tiles) or 256-row (256 x 128 tiles) WMMA GEMM on a projector weight: rows a multiple
+    of rows_tile, N of 128, K of 64 (timing candidates for the encoder's 64x64-tile gemm)."""
+    assert K % 64 == 0 and N % 128 == 0 and rows_tile in (128, 256)
+    t = (_gg.gemm_big256 if rows_tile == 256 else _gg.gemm_big)(fmt, "store")
+    base = f"{_gg.PREFIX}_gemm_{fmt}_store_m{rows_tile}"; name = f"v_gemm_{fmt}_store_m{rows_tile}_{K}x{N}"
+    t = t.replace(base, name).replace(f"range(%rows_arg, {rows_tile}, 8192)", f"range(%rows_arg, {rows_tile}, {MAXROWS})")
+    return name, t   # gfx11 only (a timing candidate; gen_gemm emits these kernels' gfx12 twins its own way)
+
 def gemm(fmt, K, N, mode="store"):
     """Shape-specialized GEMM: Y[rows, N] (+)= X16[rows, K] . W[N, K]^T; rows a multiple of 64.
     Shapes the 64-aligned WMMA tiles cannot cover (K or N not a multiple of 64): gemm_edge when K is a multiple of 16
