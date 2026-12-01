@@ -25,6 +25,10 @@ class QualificationTests(unittest.TestCase):
                 self.assertEqual(uplift.metric_row(old, new)["status"], status)
         self.assertEqual(uplift.metric_row(0.5, 0, acceptance=True)["status"], "regression")
         self.assertEqual(uplift.metric_row(0, 0, acceptance=True)["status"], "pass")
+        # No drafting on either SDK (Ornith-1.5-35B-A3B at 32k): 0.0 under 0.2.0's accounting, no proposals in 0.3.0.
+        self.assertEqual(uplift.metric_row(0.0, None, acceptance=True)["status"], "pass")
+        self.assertEqual(uplift.metric_row(0.4, None, acceptance=True)["status"], "missing")
+        self.assertEqual(uplift.metric_row(0.0, None)["status"], "missing")
         # The absolute floor: tiny acceptance values move by more than 10 % without meaning anything.
         self.assertEqual(uplift.metric_row(0.007, 0.005, acceptance=True)["status"], "pass")
         self.assertEqual(uplift.metric_row(0.45, 0.43, acceptance=True)["status"], "pass")
