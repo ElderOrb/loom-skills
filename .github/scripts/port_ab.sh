@@ -55,7 +55,7 @@ serve_all() {   # every variant in one loom-serve (elastic budget: the sum of th
 }
 serve_one() {   # serve_one V [extra flags]: V alone
   local v=$1; shift
-  "$SV/stop.sh" ab >/dev/null 2>&1; "$SV/stop.sh" "one-$v" >/dev/null 2>&1
+  for f in "${LOOM_SERVE_STATE:-$HOME/.cache/loom-serve}"/*.pid; do [ -f "$f" ] && "$SV/stop.sh" "$(basename "$f" .pid)" >/dev/null 2>&1; done   # every other server (the port is shared)
   local extra=(); [ $# -gt 0 ] && extra=(-- "$@")
   "$SV/serve.sh" "one-$v" "$port" amdgpu "${MEM[$v]}" "ab/$v/pkg/model.json" "${extra[@]}" > "$OUT/serve_one_$v.txt" 2>&1 || { tail -5 "$OUT/serve_one_$v.txt"; return 1; }
 }
