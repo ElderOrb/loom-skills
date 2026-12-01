@@ -39,10 +39,10 @@ import subprocess
 import sys
 
 SKIP = re.compile(r"^(parameter(/.*)?|.*\.gguf|model_target\.json|model_d\d+\.json|\.loom-fetch\.lock|\.cache(/.*)?)$")
-CARD = ("README.md", "info.json", "REPORT.md")
 # The Hub counts a model's downloads by requests to config.json when no registered library applies (hrx-loom isn't one).
 # Loom never reads this file: a full fetch requests it once, while our tooling fetches named files and never counts.
 STATS = "config.json"
+CARD = ("README.md", "info.json", "REPORT.md", STATS)  # upload writes STATS itself
 STATS_BODY = {"library": "hrx-loom", "format": "loom-package",
               "note": "Marker so the Hugging Face Hub counts downloads; Loom does not read it."}
 
@@ -303,7 +303,7 @@ def cmd_upload(a):
     write_stats_marker(a.out)
     local = {os.path.relpath(os.path.join(r, f), a.out).replace(os.sep, "/") for r, _, fs in os.walk(a.out) for f in fs}
     if a.dry_run:
-        files = sorted(f for f in local if not a.card_only or f in (*CARD, STATS))
+        files = sorted(f for f in local if not a.card_only or f in CARD)
         print(f"dry run: would upload {len(files)} files to https://huggingface.co/{a.repo}"
               + (" (card only)" if a.card_only else "") + ": " + ", ".join(files[:12]) + (" ..." if len(files) > 12 else ""))
         return
@@ -355,7 +355,7 @@ def cmd_upload(a):
             snapshot = snapshot_download(a.repo, revision=parent, allow_patterns=["program/*.loom"])
             if programs_sha256(snapshot) != xsj_programs:
                 sys.exit(f"{a.repo}@{parent}: target programs differ from the package carrying XSJ evidence")
-        files = list(CARD) + card_model(a, api) + [STATS]
+        files = list(CARD) + card_model(a, api)
     else:
         extras = sorted(remote - local - {".gitattributes"})
         if extras:

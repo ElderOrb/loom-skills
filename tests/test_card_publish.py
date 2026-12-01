@@ -78,7 +78,7 @@ class CardPublication(unittest.TestCase):
         hub.snapshot_download.assert_called_once_with(REPO, revision=PARENT, allow_patterns=["program/*.loom"])
         hub.hf_hub_download.assert_called_once_with(REPO, "model.json", revision=PARENT)
         self.assertEqual(api.upload_folder.call_args.kwargs["parent_commit"], PARENT)
-        self.assertEqual(api.upload_folder.call_args.kwargs["allow_patterns"], [*publish_package.CARD, "model.json", publish_package.STATS])
+        self.assertEqual(api.upload_folder.call_args.kwargs["allow_patterns"], [*publish_package.CARD, "model.json"])
 
     def test_changed_preset_rejected_even_after_regeneration(self):
         self.build()

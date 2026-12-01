@@ -239,7 +239,7 @@ class UploadSafetyTests(unittest.TestCase):
         self.upload()
         kwargs = self.api.upload_folder.call_args.kwargs
         self.assertNotIn("delete_patterns", kwargs)
-        self.assertEqual(kwargs["allow_patterns"], [*PUBLISH.CARD, PUBLISH.STATS])
+        self.assertEqual(kwargs["allow_patterns"], list(PUBLISH.CARD))
 
     def test_dry_run_stays_offline_without_parent(self):
         self.args.parent_commit = None
