@@ -9,6 +9,9 @@
   },
   "thinkingmachines-TML-d24-varloop-research-loom": {
    "radeon-r9700": "Out of scope for the R9700 (low priority): a research model the fleet sizing kit cannot build."
+  },
+  "unsloth-Inkling-2-Mini-loom": {
+   "radeon-r9700": "Out of scope for the R9700 for now (owner, Dec 1 2026): its attention kernels do not compile for RDNA4 on SDK 0.3.0; set false to add the R9700 once fixed."
   }
  }
 }
