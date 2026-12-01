@@ -75,14 +75,27 @@ ph port
   [ $rc = 0 ] || { echo "port.sh exit $rc"; exit $rc; }
   gguf=$(ls "$W"/gguf/*.gguf | head -1)
   [ -s "$W/loom_root" ] && export LOOM_ROOT=$(cat "$W/loom_root") VENV=$(cat "$W/loom_root")/.venv
+  # PORT_AB (an optimization lane's same-runner A/B of generator switches, port_ab.sh): right after the port with
+  # PORT_AB_ONLY=1 (the default: no qualify / finalize), else after finalize
+  if [ -n "${PORT_AB:-}" ] && [ "${PORT_AB_ONLY:-1}" = 1 ]; then
+    echo "$(date +%s) port_ab" >> "$D/phases.log"
+    "$here/.github/scripts/port_ab.sh" "$here/$PORT_AB" "$W" "$out" "$port" "$lport" > "$out/port_ab.log" 2>&1 9>&-; echo "port_ab exit $?"
+    tail -40 "$out/ab/summary.txt" 2>/dev/null; exit 99
+  fi
   echo "$(date +%s) qualify" >> "$D/phases.log"
   "$B/qualify.sh" "$W/pkg" "$url" "$gguf" "$W/bench" "$lport" > "$out/qualify.log" 2>&1 9>&-; echo "qualify exit $?"
   grep "^QUALIFY_RESULT" "$out/qualify.log" | cut -c1-600
   echo "$(date +%s) finalize" >> "$D/phases.log"
   "$B/finalize.sh" "$W/pkg" "$url" "$gguf" "$W/bench" "$lport" > "$out/finalize.log" 2>&1 9>&-; frc=$?
   echo "finalize exit $frc"; grep "^FINALIZE\|AUDIT" "$out/finalize.log" | tail -3
+  if [ -n "${PORT_AB:-}" ]; then
+    echo "$(date +%s) port_ab" >> "$D/phases.log"
+    "$here/.github/scripts/port_ab.sh" "$here/$PORT_AB" "$W" "$out" "$port" "$lport" > "$out/port_ab.log" 2>&1 9>&-; echo "port_ab exit $?"
+    tail -40 "$out/ab/summary.txt" 2>/dev/null
+  fi
   exit 0
 ) ; rc=$?
+[ $rc = 99 ] && { ph done; save_logs; result ok port_ab 0; exit 0; }   # PORT_AB_ONLY: the A/B is the job
 [ $rc = 0 ] || { ph done; save_logs; result failed port $rc; exit $rc; }
 
 ph evidence

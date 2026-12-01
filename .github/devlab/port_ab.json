@@ -1,0 +1,11 @@
+{
+ "_comment": "Granite Vision 5.0 optimization lane (port_ab.sh, PORT_AB in port.json): base = the encoder before gemm_edge / im2col / the shared row scale; enc = this branch's encoder; gqa / gqa1k = enc + the K/V-once decode attention at head_dim 64 (from 4096 / 1024 visible keys).",
+ "context": 40960,
+ "variants": [
+  {"name": "base", "build": {"VISION_GEMM_EDGE": "0", "VISION_PATCH_GEMM": "0", "VISION_SCALE_REUSE": "0"}},
+  {"name": "enc", "build": {}},
+  {"name": "gqa", "build": {"ATTN_GQA_D64": "1"}},
+  {"name": "gqa1k", "build": {"ATTN_GQA_D64": "1", "ATTN_GQA_FROM": "1024"}}
+ ],
+ "steps": ["image:4", "ab:decode,decode_2k,decode_32k,c4:5", "profile:enc:dec,dec2k,dec32k,pf2k", "llama_image:4"]
+}

@@ -933,7 +933,7 @@ from gen_gdn import single_form  # noqa: E402  the recurrence form gen_llm.py bu
 single_form(_draft.get("kind"))
 _seg = bool(_draft.get("kind") and D in (64, 128) and KVH <= 2)   # gen_llm.seg_tokens(): drafting builds with few KV heads take the segment path
 _gqa = attn_rules.gqa(bool(_draft.get("kind")), _seg, D) and attn_rules.paged(attn_rules.UNROLL) and attn_rules.butterfly(attn_rules.UNROLL)
-if _gqa and D == 128 and os.environ.get("PREFILL_CONT", "1") != "0":
+if _gqa and D in (64, 128) and os.environ.get("PREFILL_CONT", "1") != "0":
     prefill_cont_case(A0, attn_rules.ATTN_GQA_FROM + 200, 16, 0, "pc_gqa")
 if cfg.get("attn_sinks") and os.environ.get("PREFILL_CONT", "1") != "0":
     _sl = cfg.get("sliding_layers") or []
