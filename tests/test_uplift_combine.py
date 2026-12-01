@@ -5,7 +5,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "fleet"))
 import uplift_combine as uplift
-from uplift_qualify import report, skip_report, write
+from uplift_qualify import load, report, skip_report, write
 from uplift_publish import qualification_record, validate_devices
 
 
@@ -46,6 +46,28 @@ class CombinedQualificationTests(unittest.TestCase):
         for device in uplift.DEVICES:
             self.skipped(device)
         self.assertEqual(uplift.combine(self.root, self.root / "out")["verdict"], "fail")
+
+    def test_out_of_scope_gpu_is_skipped_with_its_reason(self):
+        self.evidence("strix-halo")
+        request = dict.fromkeys(uplift.SHARED)
+        request.update(schema=1, device="radeon-r9700", baseline_revision="a" * 40, generator_revision="b" * 40,
+                       baseline_repo="loom-fun/test", baseline_sdk="0.2.0", candidate_sdk="0.3.0")
+        write(self.root / "radeon-r9700/qualification.json", skip_report(request, reason="owner: low priority"))
+        result = uplift.combine(self.root, self.root / "out")
+        self.assertEqual(result["verdict"], "pass")
+        validate_devices(result, [result["candidate_programs_sha256"], result["candidate_package_sha256"]])
+
+    def test_failing_new_gpu_does_not_block_the_uplift_of_covered_gpus(self):
+        self.evidence("strix-halo")
+        self.evidence("radeon-r9700", regression=True)
+        report = load(self.root / "radeon-r9700/qualification.json")
+        report["mode"] = "new"
+        write(self.root / "radeon-r9700/qualification.json", report)
+        result = uplift.combine(self.root, self.root / "out")
+        self.assertEqual(result["verdict"], "pass")
+        self.assertEqual(set(result["metrics"]), {"strix-halo/decode"})
+        self.assertIn("radeon-r9700 not added", result["summary"])
+        validate_devices(result, [result["candidate_programs_sha256"], result["candidate_package_sha256"]])
 
     def test_both_pass_on_identical_package(self):
         for device in uplift.DEVICES:

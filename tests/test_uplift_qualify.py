@@ -335,6 +335,20 @@ class GpuCoverageTests(unittest.TestCase):
         (self.root / "fleet/gpu_scope.json").write_text(json.dumps({"models": {"small-loom": {"strix-halo": "R9700 only"}}}))
         self.assertEqual(self.mode("small-loom", "strix-halo", {}), ("out_of_scope", "R9700 only"))
 
+    def test_scope_entry_false_brings_a_gpu_back(self):
+        (self.root / "fleet").mkdir()
+        (self.root / "fleet/gpu_scope.json").write_text(json.dumps({"models": {"small-loom": {"radeon-r9700": False}}}))
+        devices = {"radeon-r9700": {"state": "not_a_target", "reason": "was low priority"}}
+        self.assertEqual(self.mode("small-loom", "radeon-r9700", devices), ("new", None))
+
+    def test_unified_memory_gpu_keeps_a_published_does_not_fit(self):
+        devices = {"strix-halo": {"state": "unsupported", "required_bytes": 140_000_000_000}}
+        self.assertEqual(self.mode("huge-loom", "strix-halo", devices), ("skip", 140_000_000_000))
+
+    def test_acceptance_floor_leaves_tiny_acceptance_to_the_throughput_gate(self):
+        # Below 0.03 no acceptance drop is a regression; decode throughput still gates a drafter that stops working.
+        self.assertEqual(uplift.metric_row(0.025, 0.0, acceptance=True)["status"], "pass")
+
     def test_unsized_model_names_the_fix(self):
         with self.assertRaisesRegex(ValueError, "fit.py --device radeon-r9700 other-loom"):
             self.mode("other-loom", "radeon-r9700", {})

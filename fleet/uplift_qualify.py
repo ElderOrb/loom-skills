@@ -125,12 +125,18 @@ BASELINE_VARIANTS = {"fun", "funnd"}
 
 
 def out_of_scope(info, slug, device, root=ROOT):
-    """The owner's reason a GPU is not a target of this model: the card's not_a_target state, else fleet/gpu_scope.json."""
+    """The owner's reason a GPU is not a target of this model: fleet/gpu_scope.json (a string: out of scope; false: back in
+    scope, which overrides a published not_a_target), else the card's not_a_target state."""
+    path = root / "fleet/gpu_scope.json"
+    entry = (load(path)["models"].get(slug) or {}).get(device) if path.exists() else None
+    if entry is False:
+        return None
+    if entry:
+        return entry
     dev = (info.get("devices") or {}).get(device) or {}
     if dev.get("state") == "not_a_target":
         return dev.get("reason") or "Not a target GPU of this model."
-    path = root / "fleet/gpu_scope.json"
-    return (load(path)["models"].get(slug) or {}).get(device) if path.exists() else None
+    return None
 
 
 def device_mode(info, slug, device, root=ROOT):
@@ -145,6 +151,9 @@ def device_mode(info, slug, device, root=ROOT):
         return "uplift", None
     if reason:
         return "out_of_scope", reason
+    dev = (info.get("devices") or {}).get(device) or {}
+    if dev.get("state") == "unsupported" and type(dev.get("required_bytes")) is int and card_lib.GPUS[device]["memory_bytes"] is None:
+        return "skip", dev["required_bytes"]   # the card already says it does not fit (no fit table to re-check)
     if card_lib.GPUS[device]["memory_bytes"] is None:
         return "new", None   # unified memory (Strix Halo): no pool to outgrow
     table = root / card_lib.registry.fit_table(device)
@@ -210,9 +219,14 @@ def job_document(request, model, cfg, info, lock, bundle_run=None, shared_preset
         row = card_lib.fit_rows(ROOT / card_lib.registry.fit_table(gpu), gpu, ROOT)[slug]
         served = job.get("served_context")
         override = card_lib.gpu_preset_execution(row, served, gpu) or ({"context_capacity": served} if served else {})
-        presets[alternate] = {**next(iter(presets.values())), **override}
-        model = {**model, "presets": {**model["presets"], alternate: {**next(iter(model["presets"].values())),
-                                                                       "execution": presets[alternate]}}}
+        execution = {**next(iter(presets.values())), **override}
+        if execution != next(iter(presets.values())):   # at native context with no device settings: the default serves it
+            presets[alternate] = execution
+            model = {**model, "presets": {**model["presets"], alternate: {**next(iter(model["presets"].values())),
+                                                                           "execution": execution}}}
+    if new_gpu:
+        # The budget the GPU is served (and published) with: the job's device budget, not build.py's native-context need.
+        request["served_memory_bytes"] = next((v for k, v in job.items() if k.startswith("memory_bytes_")), None)
     # A device preset another GPU of this uplift adds (a newly covered R9700): every GPU builds the same package.
     for name, execution in (shared_presets or {}).items():
         presets.setdefault(name, execution)
