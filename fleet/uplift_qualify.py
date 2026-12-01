@@ -295,6 +295,10 @@ def metric_row(old, new, *, acceptance=False, required=True, baseline=True, floo
     if not baseline:
         # A GPU the baseline card never covered: the candidate's value is new evidence, not a comparison.
         status = "new" if new is not None else "missing"
+    elif acceptance and old == 0 and new is None:
+        # No drafting at this context on either SDK: 0.2.0 counted the configured depth as proposals (acceptance
+        # 0.0), 0.3.0 counts the proposals actually made, so none gives no acceptance value at all.
+        status = "pass"
     elif old is None or new is None:
         status = "skip" if old is new is None and not required else "missing"
     elif old == 0:
