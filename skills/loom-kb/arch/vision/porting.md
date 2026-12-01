@@ -31,11 +31,14 @@ What happens (all generated, nothing per model):
   -> 488 / 653 / 648 ms before the WMMA attention, llama.cpp ROCm b1393 654 / 955 / 963 ms (run 46564220298).
   The same kernel in full mode (`qseg = 0`: one runtime-sized segment, masked key tail, fused-qkv offsets) takes the
   non-windowed layers of the other families: a 3072-token Qwen3.5 layer 285 -> 5.5 ms (kbench 46568664757). These are
-  choices (`vision.gemm.edge`, `vision.patch_gemm`, `vision.scale_reuse`, `vision.attn.wmma`), on for facet/vision.
+  choices: `vision.patch_gemm` and `vision.scale_reuse` on for facet/vision; `vision.gemm.edge` and `vision.attn.wmma` only
+  for the families whose llama.cpp vision gate passed with them (granite, qwen35, gemma4; facet/vision scope.json). A new
+  family turns them on after its vision gate passes with them: f16 operands can tip a near-tie into a real divergence.
   Old vs new on the families' cards, one server (run 46568665675), image TTFT shapes / chart / photo: Qwen3.5-9B
   918 / 1481 / 8970 -> 405 / 500 / 1122 ms, Qwen2.5-VL-7B 1151 / 2080 / 8062 -> 724 / 1348 / 3195, gemma-4-E4B
-  466 / 779 / 6641 -> 134 / 156 / 330; encoder tests PASS. Muse-Glimmer keeps the scalar attention (its model node):
-  with f16 attention its encoder missed vtest's 0.25 / 2 % level (activations to |78|).
+  466 / 779 / 6641 -> 134 / 156 / 330 (with all four); encoder tests PASS. Not on for qwen2vl: Qwen2.5-VL-7B's vision
+  gate fails its text image (a whitespace-run token outside llama.cpp's top 5) with either WMMA lever alone (runs 46578034704,
+  46579019407). Not on for muse-glimmer: with f16 attention its encoder missed vtest's 0.25 / 2 % level (activations to |78|).
 - Speculative decoding stays on for image models: `spec_check.py` adds image questions when `/v1/models` lists
   image input (M-RoPE positions flow through the verify and draft stages), so port.sh and the `spec` gate check it.
 - Stage 5 runs `vision/tests/run_tests.sh`: every encoder kernel vs NumPy, then the whole encoder on the
