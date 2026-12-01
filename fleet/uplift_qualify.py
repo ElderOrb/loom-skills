@@ -265,8 +265,10 @@ def job_document(request, model, cfg, info, lock, bundle_run=None, shared_preset
         metrics.get(key, ({}, {}))[0].get("loom") is not None or
         card_lib.metric_applies(key, facts.get("kind", "llm"), facts["features"], view, context)
     )]
+    # the card template's rows only: a hand-written card's own rows (Inkling's streams4_drafted) are not measured by this job
     request["expected_acceptance"] = [] if new_gpu else [
-        key for key, (measurement, _) in metrics.items() if measurement.get("acceptance") is not None
+        key for key, (measurement, _) in metrics.items()
+        if key in card_lib.METRIC_KEYS and measurement.get("acceptance") is not None
     ]
     request["expected_spec_acceptance"] = metrics.get("spec_acceptance", ({}, None))[0].get("loom") is not None
     request["expected_gates"] = sorted(CORE_GATES | previous | {
