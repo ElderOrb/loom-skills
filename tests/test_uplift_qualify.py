@@ -25,6 +25,10 @@ class QualificationTests(unittest.TestCase):
                 self.assertEqual(uplift.metric_row(old, new)["status"], status)
         self.assertEqual(uplift.metric_row(0.5, 0, acceptance=True)["status"], "regression")
         self.assertEqual(uplift.metric_row(0, 0, acceptance=True)["status"], "pass")
+        # The absolute floor: tiny acceptance values move by more than 10 % without meaning anything.
+        self.assertEqual(uplift.metric_row(0.007, 0.005, acceptance=True)["status"], "pass")
+        self.assertEqual(uplift.metric_row(0.45, 0.43, acceptance=True)["status"], "pass")
+        self.assertEqual(uplift.metric_row(0.45, 0.40, acceptance=True)["status"], "regression")
 
     def test_preexisting_gate_failure_is_distinguished_from_regression_and_missing(self):
         cases = [("fail", "fail", "preexisting_failure"), ("fail", "pass", "pass"),
