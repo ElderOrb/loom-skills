@@ -228,7 +228,9 @@ else:
     out["decode_tps"] = decode("decode_tps", ESSAY, 300)
     out["prefill"] = []
     for n in (1000, 2000):  # short prefills are noisy (scheduling, clocks): median of a.repeats fresh-nonce runs
-        samples = [run(f"[{nonce} {i} {random.random() if a.seed is None else ''}] Summarize this documentation in one sentence.\n\n" + doc(n), 4) for i in range(a.repeats)]
+        # n in the tag: doc(1000) is a byte prefix of doc(2000), so with a fixed --seed the 1k and 2k prompts of one i
+        # would share ~1000 tokens a prefix cache could serve to the 2k request
+        samples = [run(f"[{nonce} {n} {i} {random.random() if a.seed is None else ''}] Summarize this documentation in one sentence.\n\n" + doc(n), 4) for i in range(a.repeats)]
         pps = sorted(x[1] for x in samples)
         out["prefill"].append({"prompt_tokens": samples[0][0], "prefill_tps": round(pps[len(pps) // 2], 1),
                                "min": round(pps[0], 1), "max": round(pps[-1], 1), "n": len(pps)})
