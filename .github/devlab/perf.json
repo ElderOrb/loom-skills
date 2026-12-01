@@ -1,99 +1,14 @@
 {
- "_comment": "Vision encoder levers of the Granite Vision lane (PR #1711) on the other vision families they reach: old = this checkout's starter with VISION_GEMM_EDGE=0 VISION_PATCH_GEMM=0 VISION_SCALE_REUSE=0 (the encoder before), new = the defaults (gemm_edge for the K%16 / any-N FFN GEMMs, im2col + GEMM patch embedding, one row scale per input). vtest: the encoder kernel cases and the whole new encoder vs ref_vit.py on this GPU; image: image TTFT, both packages in one loom-serve. Text programs are identical in both variants.",
+ "_comment": "Vision encoder levers of the Granite Vision lane (PR #1711) on the other vision families they reach, second pass: the encoder tests at a size each family's grid divides (gemma4v 48 px, glimmer 28 px), and glimmer's image TTFT with a larger budget (two 30B packages in one loom-serve). old = VISION_GEMM_EDGE=0 VISION_PATCH_GEMM=0 VISION_SCALE_REUSE=0 VISION_ATTN_WMMA=0, new = the defaults. First pass (run 46564075674): Qwen3.5-9B image TTFT -8..-19 %, Qwen2.5-VL-7B -15..-18 %, gemma4v tie, encoder tests PASS (qwen3vl 320x224, qwen2.5vl 448x336).",
  "memory_bytes": 30000000000,
  "kit": null,
  "llamacpp": "b1393",
  "jobs": [
-  {
-   "name": "qwen3vl-9b",
-   "card": "loom-fun/unsloth-Qwen3.5-9B-loom",
-   "variants": [
-    {
-     "name": "old",
-     "build": {
-      "VISION_GEMM_EDGE": "0",
-      "VISION_PATCH_GEMM": "0",
-      "VISION_SCALE_REUSE": "0"
-     }
-    },
-    {
-     "name": "new",
-     "build": {}
-    }
-   ],
-   "steps": [
-    "vtest:new",
-    "image:5"
-   ]
-  },
-  {
-   "name": "qwen25vl-7b",
-   "card": "loom-fun/ggml-org-Qwen2.5-VL-7B-Instruct-loom",
-   "variants": [
-    {
-     "name": "old",
-     "build": {
-      "VISION_GEMM_EDGE": "0",
-      "VISION_PATCH_GEMM": "0",
-      "VISION_SCALE_REUSE": "0"
-     }
-    },
-    {
-     "name": "new",
-     "build": {}
-    }
-   ],
-   "steps": [
-    "vtest:new:448x336",
-    "image:5"
-   ]
-  },
-  {
-   "name": "gemma4v-e4b",
-   "card": "loom-fun/unsloth-gemma-4-E4B-it-loom",
-   "kit": "gemma4",
-   "variants": [
-    {
-     "name": "old",
-     "build": {
-      "VISION_GEMM_EDGE": "0",
-      "VISION_PATCH_GEMM": "0",
-      "VISION_SCALE_REUSE": "0"
-     }
-    },
-    {
-     "name": "new",
-     "build": {}
-    }
-   ],
-   "steps": [
-    "vtest:new",
-    "image:5"
-   ]
-  },
-  {
-   "name": "glimmer-30b",
-   "card": "loom-fun/ggml-org-Muse-Glimmer-30B-loom",
-   "kit": "glimmer",
-   "memory_bytes": 60000000000,
-   "variants": [
-    {
-     "name": "old",
-     "build": {
-      "VISION_GEMM_EDGE": "0",
-      "VISION_PATCH_GEMM": "0",
-      "VISION_SCALE_REUSE": "0"
-     }
-    },
-    {
-     "name": "new",
-     "build": {}
-    }
-   ],
-   "steps": [
-    "vtest:new",
-    "image:5"
-   ]
-  }
+  {"name": "gemma4v-e4b", "card": "loom-fun/unsloth-gemma-4-E4B-it-loom", "kit": "gemma4",
+   "variants": [{"name": "new", "build": {}}],
+   "steps": ["vtest:new:336x240"]},
+  {"name": "glimmer-30b", "card": "loom-fun/ggml-org-Muse-Glimmer-30B-loom", "kit": "glimmer", "memory_bytes": 90000000000,
+   "variants": [{"name": "old", "build": {"VISION_GEMM_EDGE": "0", "VISION_PATCH_GEMM": "0", "VISION_SCALE_REUSE": "0", "VISION_ATTN_WMMA": "0"}}, {"name": "new", "build": {}}],
+   "steps": ["vtest:new:448x336", "image:3"]}
  ]
 }
