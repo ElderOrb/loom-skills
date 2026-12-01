@@ -786,7 +786,7 @@ while [ "$qi" -lt "${#queue[@]}" ]; do
         seedargs=()
         if [ "$uplift" = 1 ]; then
           skey="${p1}:${p3:-short}"; pseeds[$skey]=$(( ${pseeds[$skey]:-0} + 1 ))
-          seedargs=(--seed "uplift-${p3:-short}-${pseeds[$skey]}-$i" --decode-32k-tokens 512)
+          seedargs=(--seed "uplift-${p3:-short}-${pseeds[$skey]}-$i")   # 128-token 32k decode: the card's llama.cpp rows use the same workload
         fi
         (cd "$out" && "$T" "$B/perf.py" "$url" "$p1" --model "$cardid" --no-campaign --thinking "$TH" --repeat-rows "$rrows" --log "perf_$p1.jsonl" "${seedargs[@]}" $([ "${p3:-}" = ctx ] && echo --decode-ctx 16000,124000 || echo ${p3:+--long}) | tail -1)
       done

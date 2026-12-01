@@ -343,10 +343,46 @@ class GpuCoverageTests(unittest.TestCase):
         self.assertEqual(uplift.metric_row(None, 50.0, baseline=False)["status"], "new")
         self.assertEqual(uplift.metric_row(None, None, baseline=False)["status"], "missing")
 
-    def test_serving_memory_falls_back_to_another_gpu(self):
+    def test_serving_memory_never_borrows_another_gpus_budget(self):
         info = {"card": {}, "devices": {"radeon-r9700": {"memory_bytes": 34_000_000_000}}}
-        self.assertEqual(uplift.serving_memory(info, None, "strix-halo"), 34_000_000_000)
+        self.assertIsNone(uplift.serving_memory(info, None, "strix-halo"))
+        self.assertEqual(uplift.serving_memory(info, None, "radeon-r9700"), 34_000_000_000)
 
+    def test_out_of_scope_entry_never_erases_measured_results(self):
+        (self.root / "fleet").mkdir()
+        (self.root / "fleet/gpu_scope.json").write_text(json.dumps({"models": {"small-loom": {"radeon-r9700": "x"}}}))
+        with self.assertRaisesRegex(ValueError, "card has results"):
+            self.mode("small-loom", "radeon-r9700", {"radeon-r9700": {"gates": {}}})
+
+    def fixture(self):
+        pkg = ROOT / "skills/loom-benchmark/scripts/card/test/r9700/pkg"
+        return (uplift.load(pkg / "model.json"), uplift.load(pkg / "llm_config.json"), uplift.load(pkg / "model.json.lock"))
+
+    def test_new_pool_gpu_measures_the_candidate_alone_on_its_device_preset(self):
+        model, cfg, lock = self.fixture()
+        self.assertNotIn("chat-r9700", model["presets"])
+        request = {"device": "radeon-r9700", "mode": "new", "baseline_repo": "loom-fun/unsloth-Qwen3-0.6B-loom",
+                   "baseline_revision": "b" * 40, "candidate_sdk_selector": "0.3.0"}
+        info = {"devices": {"strix-halo": {"gates": {"compare": {"status": "pass"}}}}}
+        [job] = uplift.job_document(request, model, cfg, info, lock)["jobs"]
+        self.assertEqual(request["preset"], "chat-r9700")
+        self.assertEqual({v["name"] for v in job["variants"]}, {"staging", "stagingnd"})
+        self.assertFalse([step for step in job["steps"] if step.split(":")[1] in ("fun", "funnd")])
+        self.assertEqual(request["historical_passing_gates"], [])
+        self.assertGreater(request["metric_sessions"], 0)
+        built = next(v for v in job["variants"] if v["name"] == "staging")
+        self.assertEqual(built["preset_execution"]["chat-r9700"], request["baseline_execution"])
+
+    def test_every_gpu_builds_the_preset_a_newly_covered_gpu_adds(self):
+        model, cfg, lock = self.fixture()
+        shared = {"chat-r9700": {**model["presets"]["chat"]["execution"], "context_capacity": 17408}}
+        request = {"device": "strix-halo", "mode": "uplift", "baseline_repo": "loom-fun/unsloth-Qwen3-0.6B-loom",
+                   "baseline_revision": "b" * 40, "candidate_sdk_selector": "0.3.0"}
+        info = {"devices": {"strix-halo": {"gates": {"compare": {"status": "pass"}}}}}
+        [job] = uplift.job_document(request, model, cfg, info, lock, shared_presets=shared)["jobs"]
+        built = next(v for v in job["variants"] if v["name"] == "staging")
+        self.assertEqual(built["preset_execution"]["chat-r9700"], shared["chat-r9700"])
+        self.assertEqual(request["preset"], "chat")
 
 if __name__ == "__main__":
     unittest.main()

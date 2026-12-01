@@ -250,6 +250,12 @@ def generate_info(api, out, record):
             memory.append(report["memory_bytes"])
     if memory:
         args.extend(["--memory-bytes", max(memory)])
+    for gpu in QUALIFICATION_DEVICES:   # a newly covered pool GPU: the context and budget it was qualified at
+        report = record["device_results"][gpu]
+        if report.get("mode") == "new" and card_lib.GPUS[gpu]["memory_bytes"] and report.get("verdict") != "skip":
+            args.extend(["--served-context", f"{gpu}={report['baseline_execution']['context_capacity']}"])
+            if report.get("memory_bytes"):
+                args.extend(["--gpu-memory", f"{gpu}={report['memory_bytes']}"])
     args.extend(["--evidence", *evidence_files])
     for gpu in QUALIFICATION_DEVICES:
         roof = references["devices"].get(gpu, {}).get("roofline") or {}

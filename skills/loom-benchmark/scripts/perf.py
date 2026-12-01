@@ -34,8 +34,8 @@ Completion tokens: every timed decode request logs the tokens it generated (out[
                     same prompts, so an A/B of two builds of one model program compares the same texts. Greedy drafting
                     acceptance depends on the text: with clock nonces, 32k acceptance of one package spread 0.30-0.51 across
                     sessions on BOTH SDKs (SDK 0.3.0 uplift, Dec 2026) and a median of 3 flagged noise as a regression.
---decode-32k-tokens N  tokens generated after the 32k document (default 128; the SDK uplift uses 512: 128 drafted
-                    tokens are ~40 verify steps, too few for a stable acceptance)
+--decode-32k-tokens N  tokens generated after the 32k document (default 128, the workload every card row and its
+                    llama.cpp baseline use: a diagnostic only, a card row must keep 128)
 Warm-up (untimed, logged as warmup_decode_tps): the timed decode request itself with another nonce, so every path
 the first timed request takes (prefill, decode, drafting, lazily loaded weights, first-use kernels) has run once.
 A trivial "Say hi." left the short-prompt decode paying first-use costs (DevLab sweeps measured it 51-60 % below
