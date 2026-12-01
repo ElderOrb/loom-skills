@@ -523,18 +523,19 @@ CHOICE("decode.fuse.ple_gate", "bool", False, "PLE_GATE_FUSE", kernels=["g_mv_f3
 CHOICE("draft.assist.norm_q8", "bool", False, "AS_NORM_FUSE", kernels=["g_as_norm*_q8"], rows=ROWS_DECODE, **_E2B,
        doc="Gemma 4 assistant: g_as_norm chains + g_quant_q8 in one kernel (g_as_norm[2]_q8; -17 launches per proposal round).")
 CHOICE("decode.attn.gd_short", "bool", False, "GD_SHORT", kernels=["gd256_attention_split*", "gd512_attention_split*"], rows=_E2BD,
-       experiment=True, **_E2B,
+       **_E2B,
        doc="Short-context decode attention: each wave scores 4-8 keys for all 8 query heads, in-workgroup LDS merge (reordered sums). "
-           "Superseded by decode.attn.gd_short2 (round 2b: fused d256 14 us vs 5-6 estimated).")
+           "With gd_short.fuse: d256 split+combine 17.8 -> 14.0 us (run 46757859450); shipped (gd_short2 tied it per verify step, run 46767541925).")
 CHOICE("decode.attn.gd_short.fuse", "bool", False, "GD_SHORT_FUSE", kernels=["gd256_attention_*", "gd_ctr_zero"], rows=_E2BD,
-       experiment=True, **_E2B, doc="With decode.attn.gd_short: the d256 combine in the last-arriving split workgroup (atomic counter).")
+       **_E2B, doc="With decode.attn.gd_short: the d256 combine in the last-arriving split workgroup (atomic counter).")
 CHOICE("decode.attn.gd_short.d256_max", "int", 2048, "GD_SHORT_D256_MAX", kernels=["gd256_attention_split*"], rows=_E2BD,
        experiment=True, **_E2B, doc="Visible keys up to which decode.attn.gd_short takes the short d256 body.")
 CHOICE("decode.attn.gd_short.d512_max", "int", 512, "GD_SHORT_D512_MAX", kernels=["gd512_attention_split*"], rows=_E2BD,
        experiment=True, **_E2B, doc="Visible keys up to which decode.attn.gd_short takes the short d512 body.")
-CHOICE("decode.attn.gd_short2", "bool", False, "GD_SHORT2", kernels=["gd256s2_attention_*", "gd256_attention_*"], rows=_E2BD, **_E2B,
+CHOICE("decode.attn.gd_short2", "bool", False, "GD_SHORT2", kernels=["gd256s2_attention_*", "gd256_attention_*"], rows=_E2BD, experiment=True, **_E2B,
        doc="d256 sliding-layer decode attention: gd256s2_attention_split (one wave per 8-key split, <= 64 splits) + "
-           "gd256s2_attention_combine (all partial loads at once). Reordered sums.")
+           "gd256s2_attention_combine (all partial loads at once). Reordered sums. Ties decode.attn.gd_short+fuse per verify step "
+           "(10.14 vs 10.10 ms, run 46767541925): not shipped.")
 CHOICE("decode.attn.gd512_smax", "int", 64, "GD512_SMAX", kernels=["gd512_attention_*"], rows=["decode_32k"], experiment=True,
        generator_defaults=(None, "64"), **_E2B,
        doc="At most N split-K partials per token of the head_dim-512 decode attention (tuning knob; 64 shipped).")

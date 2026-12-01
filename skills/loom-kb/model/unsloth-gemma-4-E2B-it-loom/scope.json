@@ -22,7 +22,8 @@
     "decode.attn.gd512_mt": true,
     "decode.attn.gd512_wmma": true,
     "decode.attn.gd512_pcomb": true,
-    "decode.attn.gd_short2": true,
+    "decode.attn.gd_short": true,
+    "decode.attn.gd_short.fuse": true,
     "prefill.prune_shared_gather": true,
     "prefill.attn.flash2_swa_split": true,
     "prefill.gemm.m256_f16o": true,
@@ -34,7 +35,7 @@
     "prefill.fuse.post_add_rs": true,
     "prefill.fuse.ple_gate_rs": true
    },
-   "evidence": "exp-e2b-opt (Strix Halo optimization stack, set = bin/r2d_all.env). DevLab Strix Halo: round 2a runs 46753453077 / 46753455735 (opt1 gates:dev PASS; f32 PLE matvec unroll decode +2.6/+1.9 %, c4 +1.6/+3.4 %), round 2b run 46757859450 (ktest 195/195, textmatch 3/3; NORM_Q8_FUSE dropped), round 2c run 46763242478 (stack: gates:dev PASS, func pass, ktest 200/200; decode 148.9 card -> 172.6 tok/s, decode_32k 103.2 -> 130.8, prefill 1k/32k 4178/2766 -> 12.8k/8.3k; Q5 assistant head +5 % decode vs Q8). Round 2d adds GD_SHORT2 + GD512_PCOMB. Dual-target package: every key but decode.attn.gd512_wmma / prefill.gemm.m256_g32 / m256_a32 (gfx11 only) also changes the R9700 programs; prefill.fuse.post_norm_noh true overrides the gemma4 family rule for this model (the stack's ktest and gates ran with it)."
+   "evidence": "exp-e2b-opt (Strix Halo optimization stack, set = round 2c stack + GD512_PCOMB). DevLab Strix Halo: round 2a runs 46753453077 / 46753455735 (opt1 gates:dev PASS; f32 PLE matvec unroll decode +2.6/+1.9 %, c4 +1.6/+3.4 %), round 2b run 46757859450 (ktest 195/195, textmatch 3/3; NORM_Q8_FUSE dropped), round 2c run 46763242478 (stack: gates:dev PASS, func pass, ktest 200/200; decode 148.9 card -> 172.6 tok/s, decode_32k 103.2 -> 130.8, prefill 1k/32k 4178/2766 -> 12.8k/8.3k; Q5 assistant head +5 % decode vs Q8). Round 2d run 46767541925: GD512_PCOMB decode_32k 14.33 -> 13.62 ms per verify step (-5 %); GD_SHORT2 tied GD_SHORT+FUSE (not shipped). Dual-target package: every key but decode.attn.gd512_wmma / prefill.gemm.m256_g32 / m256_a32 (gfx11 only) also changes the R9700 programs; prefill.fuse.post_norm_noh true overrides the gemma4 family rule for this model (the stack's ktest and gates ran with it)."
   },
   {
    "when": {

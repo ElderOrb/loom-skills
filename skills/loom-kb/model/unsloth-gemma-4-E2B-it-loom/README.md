@@ -3,7 +3,7 @@
 ## Programs: the Strix Halo optimization stack (exp-e2b-opt)
 
 The rule without a `when` turns on the gemma-4-E2B opt-in passes measured on Strix Halo (DevLab rounds 2a-2d: runs 46753453077 /
-46753455735, 46757859450, 46763242478; set = the round-2d stack). Each is a registered choice (`choices.py`, `from_pr` exp-e2b-opt);
+46753455735, 46757859450, 46763242478, 46767541925; set = the round-2c stack + decode.attn.gd512_pcomb). Each is a registered choice (`choices.py`, `from_pr` exp-e2b-opt);
 the passes live in `loom-port-llm/reference/gemma4-example/e2b_opt.py` (gemma4 kit) and `starter/draft/gen_assist.py` (assistant head).
 
 - Decode: wave-coalesced Q8 activation quant + dead-launch pruning, no dead post-FFN norm, packed and unrolled f32 PLE matvecs,
