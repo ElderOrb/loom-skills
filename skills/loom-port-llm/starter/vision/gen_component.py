@@ -75,34 +75,74 @@ def resize_kernels(filt):
 
 
 def copy_kernel():
-    return "v_copy", '''kernel.def export("v_copy") @v_copy(%n: index) {
-  %c1 = index.constant 1 : index
-  %c256 = index.constant 256 : index
-  %c255 = index.constant 255 : index
-  %n_up = index.add %n, %c255 : index
-  %groups = index.div %n_up, %c256 : index
-  kernel.launch.config workgroups(%groups, %c1, %c1) workgroup_size(%c256, %c1, %c1) : index
-} launch(%n_arg: index, %x: buffer, %y: buffer) {
-  %n = index.assume %n_arg [range(%n_arg, 1, 268435456)] : index
-  %c256 = index.constant 256 : index
-  %gid = kernel.workgroup.id<x> : index
-  %lid = kernel.workitem.id<x> : index
-  %i = index.madd %gid, %c256, %lid : index
-  %live = index.cmp ult, %i, %n : index
-  scf.if %live {
-    %bi = index.assume %i [lt(%i, %n)] : index
-    %zero = index.constant 0 : offset
-    %xv = buffer.view %x[%zero] : buffer -> view<[%n]xf32>
-    %a = view.load %xv[%bi] : view<[%n]xf32> -> f32
-    %yv = buffer.view %y[%zero] : buffer -> view<[%n]xf32>
-    view.store %a, %yv[%bi] : f32, view<[%n]xf32>
-  }
-  kernel.return
-}
-'''
+    return G.copy()
 
 
-FILTER = {"gemma4v": "bicubic", "qwen3vl_merger": "bicubic", "qwen2.5vl_merger": "bicubic", "muse-glimmer": "lanczos"}
+FILTER = {"gemma4v": "bicubic", "qwen3vl_merger": "bicubic", "qwen2.5vl_merger": "bicubic", "muse-glimmer": "lanczos",
+          "granite4_vision": "bicubic"}
+# granite4_vision (llava-next anyres): the stage's extra config beyond the canvas (grid) size, from the request metadata
+# [canvas w, canvas h, content w, content h, unpadded grid w, unpadded grid h] (gen_chat_vision.geometry)
+ANYRES_KEYS = ("content_w", "content_h", "unpad_w", "unpad_h")
+
+
+def anyres_prelude(c):
+    """Command-program lines for granite4_vision: the stacked tiles' size (an S-wide column of 1 + gx * gy S x S tiles)
+    and the assembly's scalars, from the stage config."""
+    S = c["tile"]; o = c["out_side"]
+    return "\n".join([f"  %{k} = config.get @vision.{k} : index" for k in ANYRES_KEYS] + [f'''  %canvas_h = config.get @vision.height : index
+  %canvas_w = config.get @vision.width : index
+  %ctile = index.constant {S} : index
+  %cone = index.constant 1 : index
+  %ctwo = index.constant 2 : index
+  %gx = index.div %canvas_w, %ctile : index
+  %gy = index.div %canvas_h, %ctile : index
+  %ntl0 = index.mul %gx, %gy : index
+  %ntl = index.add %ntl0, %cone : index
+  %img_w = index.constant {S} : index
+  %img_h = index.mul %ntl, %ctile : index
+  %cos = index.constant {o} : index
+  %cov = index.constant {o * o} : index
+  %gxo = index.mul %gx, %cos : index
+  %gyo = index.mul %gy, %cos : index
+  %uox0 = index.sub %gxo, %unpad_w : index
+  %uox = index.div %uox0, %ctwo : index
+  %uoy0 = index.sub %gyo, %unpad_h : index
+  %uoy = index.div %uoy0, %ctwo : index
+  %up1 = index.add %unpad_w, %cone : index
+  %R0 = index.mul %unpad_h, %up1 : index
+  %R = index.add %R0, %cov : index
+  %offx0 = index.sub %canvas_w, %content_w : index
+  %offx = index.div %offx0, %ctwo : index
+  %offy0 = index.sub %canvas_h, %content_h : index
+  %offy = index.div %offy0, %ctwo : index'''])
+
+
+def anyres_resize(rk, c):
+    """Overview (stretched to S x S) and refined content (content_w x content_h) through the header-driven passes, then
+    the stacked tiles: the refined content centred in the black grid canvas, cut into S x S tiles after the overview."""
+    S = c["tile"]; st = G.tile_stack(S)[0]
+    return f'''  %wide_n = index.mul %max_rows, %canvas_w : index
+  %wide_n3 = index.mul %wide_n, %c3 : index
+  %wide_bpe = index.constant 1 : offset
+  %wide_size = index.scale %wide_n3, %wide_bpe : index, offset -> offset
+  %wide = buffer.alloca<global> align(256) %wide_size : buffer
+  %pix_size = index.scale %n_pix, %wide_bpe : index, offset -> offset
+  %pix = buffer.alloca<global> align(256) %pix_size : buffer
+  %pixf_bpe = index.constant 4 : offset
+  %pixf_size = index.scale %n_pix, %pixf_bpe : index, offset -> offset
+  %pixf = buffer.alloca<global> align(256) %pixf_size : buffer
+  %ov_size = index.constant {S * S * 3} : offset
+  %ov = buffer.alloca<global> align(256) %ov_size : buffer
+  %rf_px = index.mul %canvas_w, %canvas_h : index
+  %rf_n = index.mul %rf_px, %c3 : index
+  %rf_size = index.scale %rf_n, %wide_bpe : index, offset -> offset
+  %rf = buffer.alloca<global> align(256) %rf_size : buffer
+  kernel.launch @{rk[0][0]}[%ctile, %max_rows](%ctile, %max_rows, %input, %wide) : [index, index](index, index, buffer, buffer)
+  kernel.launch @{rk[1][0]}[%ctile, %ctile](%ctile, %ctile, %input, %wide, %ov) : [index, index](index, index, buffer, buffer, buffer)
+  kernel.launch @{rk[0][0]}[%content_w, %max_rows](%content_w, %max_rows, %input, %wide) : [index, index](index, index, buffer, buffer)
+  kernel.launch @{rk[1][0]}[%content_h, %content_w](%content_h, %content_w, %input, %wide, %rf) : [index, index](index, index, buffer, buffer, buffer)
+  kernel.launch @{st}[%n_pix](%n_pix, %gx, %content_w, %content_h, %offx, %offy, %ov, %rf, %pix) : [index](index, index, index, index, index, index, buffer, buffer, buffer)'''
+
 
 
 def encoder_program(c, max_side=4096):
@@ -113,13 +153,16 @@ def encoder_program(c, max_side=4096):
     for n, s in rk:
         kernels[n] = s
     ck = copy_kernel(); kernels[ck[0]] = ck[1]
+    anyres = c["family"] == EN.GRANITE
+    if anyres:
+        sk = G.tile_stack(c["tile"]); kernels[sk[0]] = sk[1]
     P, m, E = c["patch"], c["merge"], c["E"]
     L = ['''config.decl @vision.height : %value: index where [range(%value, 1, 16384)]
 config.decl @vision.width : %value: index where [range(%value, 1, 16384)]
-
+''' + "".join(f"config.decl @vision.{k} : %value: index where [range(%value, 1, 16384)]\n" for k in (ANYRES_KEYS if anyres else ())) + '''
 command.def public @vision_encode() launch(%weights: buffer, %input: buffer, %output: buffer) {''',
-         f'''  %img_h = config.get @vision.height : index
-  %img_w = config.get @vision.width : index
+         (anyres_prelude(c) if anyres else '''  %img_h = config.get @vision.height : index
+  %img_w = config.get @vision.width : index''') + f'''
   %cP = index.constant {P} : index
   %cm = index.constant {m} : index
   %c1 = index.constant 1 : index
@@ -154,7 +197,10 @@ command.def public @vision_encode() launch(%weights: buffer, %input: buffer, %ou
         L.append(f"  %{name}_size = index.scale %{name}_n, %{name}_bpe : index, offset -> offset")
         L.append(f"  %{name} = buffer.alloca<global> align(256) %{name}_size : buffer")
     # resize: input payload -> wide (src_h x dst_w x 3) -> pix (dst_h x dst_w x 3)
-    L.append(f'''  %wide_n = index.mul %max_rows, %img_w : index
+    if anyres:
+        L.append(anyres_resize(rk, c))
+    else:
+        L.append(f'''  %wide_n = index.mul %max_rows, %img_w : index
   %wide_n3 = index.mul %wide_n, %c3 : index
   %wide_bpe = index.constant 1 : offset
   %wide_size = index.scale %wide_n3, %wide_bpe : index, offset -> offset
@@ -177,7 +223,9 @@ command.def public @vision_encode() launch(%weights: buffer, %input: buffer, %ou
     consts = {}
     def scalar(expr):
         """index SSA for a plan scalar expression."""
-        if expr in ("T", "Tp", "M", "Mp", "gw", "gh", "n_pix", "NH"):
+        if expr == "uw":
+            return "%unpad_w"
+        if expr in ("T", "Tp", "M", "Mp", "gw", "gh", "n_pix", "NH", "R", "gx", "uox", "uoy"):
             return "%" + expr
         if expr == "img_w":
             return "%img_w"
@@ -198,21 +246,37 @@ command.def public @vision_encode() launch(%weights: buffer, %input: buffer, %ou
         for kind, n in args:
             if kind == "S":
                 av.append(scalar(n)); at.append("index")
-            elif kind == "B":
-                av.append("%" + n); at.append("buffer")
+            elif kind == "B":   # "final": the image's rows, straight into the output (granite4_vision's anyres assembly)
+                av.append("%output" if n == "final" else "%" + n); at.append("buffer")
             else:
                 av.append(wdecl[n]); at.append(f'view<{c["tensors"][n]["bytes"]}xi8>')
         L.append(f"  kernel.launch @{kern}[{', '.join(g)}]({', '.join(av)}) : [{', '.join('index' for _ in g)}]({', '.join(at)})")
-    L.append(f'''  %out_rows = index.constant {c["out_row"]} : index
+    L.append(("  command.return\n}" if anyres else f'''  %out_rows = index.constant {c["out_row"]} : index
   %final_n = index.mul %M, %out_rows : index
   kernel.launch @v_copy[%final_n](%final_n, %out, %output) : [index](index, buffer, buffer)
   command.return
-}}''')
+}}'''))
     return "\n".join(kernels.values()) + "\n" + "\n".join(L) + "\n"
 
 
-def prepare_program(c, default_hw, out_dim, max_rows):
+def stage_keys(c):
+    """@vision_stage's config keys after (height, width): granite4_vision's anyres sizes."""
+    return ANYRES_KEYS if c["family"] == EN.GRANITE else ()
+
+
+def stage_decl(c):
+    return ", ".join(["%height: i64", "%width: i64"] + [f"%{k}: i64" for k in stage_keys(c)])
+
+
+def stage_call(c, args):
+    """func.call of @vision_stage with SSA args (height, width, extra...)."""
+    return f"func.call @vision_stage({', '.join(args)}) : ({', '.join(['i64'] * len(args))}) -> (i32)"
+
+
+def prepare_program(c, default_hw, out_dim, max_rows, default_extra=()):
     """Cold preparation: binds the 'vision' parameter scope to the encoder stage."""
+    extra = "".join(f"  %x_{k} = scalar.constant {v} : i64\n" for k, v in zip(stage_keys(c), default_extra))
+    call = stage_call(c, ["%h", "%w"] + [f"%x_{k}" for k in stage_keys(c)])
     return f'''// Image component preparation (generated by gen_component.py).
 func.decl import("prepare") @source_scope(%scope: buffer) -> (i32)
 func.decl import("prepare") @parameter(%stage: i32, %binding: i32, %input: i32, %source: i32, %policy: buffer)
@@ -224,14 +288,14 @@ global.rodata.def @vision_policy = bytes("{hexs("vision_weights.loom" if c.get("
 global.rodata.def @vision_name = bytes("{hexs(c["family"] + "-projector")}")
 global.rodata.def @vision_empty = bytes("")
 
-func.decl @vision_stage(%height: i64, %width: i64) -> (i32)
+func.decl @vision_stage({stage_decl(c)}) -> (i32)
 
 func.def public @text_image_prepare_v1(%directory: buffer, %options: buffer) -> (i64, i64, i64, i64, buffer, buffer, buffer) {{
   %forecast = global.load @vision_forecast_root : buffer
   func.call @memory_forecast(%forecast) : (buffer)
   %h = scalar.constant {default_hw[1]} : i64
   %w = scalar.constant {default_hw[0]} : i64
-  %stage = func.call @vision_stage(%h, %w) : (i64, i64) -> (i32)
+{extra}  %stage = {call}
   %scope = global.load @vision_scope : buffer
   %checkpoint = func.call @source_scope(%scope) : (buffer) -> (i32)
   %policy = global.load @vision_policy : buffer
@@ -251,13 +315,30 @@ func.def public @text_image_prepare_v1(%directory: buffer, %options: buffer) -> 
 
 def control_program(c, out_dim, max_rows, scratch_bytes):
     """Request/batch/run callbacks plus the memory forecast."""
+    keys = stage_keys(c); nm = 2 + len(keys)
+    meta_load = "\n".join([f"  %meta = buffer.view %packed[%mo] : buffer -> view<{nm}xi32>",
+                           f"  %dst_w = view.load %meta[0] : view<{nm}xi32> -> i32", f"  %dst_h = view.load %meta[1] : view<{nm}xi32> -> i32"]
+                          + [f"  %{k} = view.load %meta[{i + 2}] : view<{nm}xi32> -> i32" for i, k in enumerate(keys)])
+    extra64 = "".join(f"  %{k}64 = scalar.extui %{k} : i32 to i64\n" for k in keys)
+    if keys:   # anyres: the overview's rows plus the unpadded grid rows, each with its newline
+        o = c["out_side"]
+        rows_rule = f'''  %one_r = scalar.constant 1 : i32
+  %up1_r = scalar.addi %unpad_w, %one_r : i32
+  %grid_r = scalar.muli %unpad_h, %up1_r : i32
+  %ov_r = scalar.constant {o * o} : i32
+  %expect = scalar.addi %grid_r, %ov_r : i32'''
+    else:
+        rows_rule = f'''  %pf = scalar.constant {c["patch"] * c["merge"]} : i32
+  %gw = scalar.divui %dst_w, %pf : i32
+  %gh = scalar.divui %dst_h, %pf : i32
+  %expect = scalar.muli %gw, %gh : i32'''
     return f'''// Image component control (generated by gen_component.py).
 type.decl import("finite", "batch") @FiniteBatch
 func.decl import("finite", "batch_pack") @finite_batch_pack(%batch: ptr<@FiniteBatch>) -> (buffer, buffer)
 func.decl import("finite", "batch_finish") @finite_batch_finish(%batch: ptr<@FiniteBatch>)
 func.decl import("input") @require(%condition: i32, %diagnostic: buffer)
 func.decl import("runner") @execute_2(%stage: i32, %input: hal.buffer, %output: hal.buffer) -> (i64)
-func.decl @vision_stage(%height: i64, %width: i64) -> (i32)
+func.decl @vision_stage({stage_decl(c)}) -> (i32)
 global.rodata.def @vision_bad_rows = bytes("{hexs("image row count does not match the processed size")}")
 
 // Memory: private = largest packet + encoder scratch at the largest size; retained = output rows.
@@ -333,19 +414,14 @@ func.def public @text_image_prepare_batch_v1(%state: buffer, %tags: buffer, %bat
   %po0 = index.cast %pb : i64 to offset
   %mo = index.add %source, %mo0 : offset
   %po = index.add %source, %po0 : offset
-  %meta = buffer.view %packed[%mo] : buffer -> view<2xi32>
-  %dst_w = view.load %meta[0] : view<2xi32> -> i32
-  %dst_h = view.load %meta[1] : view<2xi32> -> i32
+{meta_load}
   %plane = buffer.view %packed[%po] : buffer -> view<12xi32>
   %src_w = view.load %plane[1] : view<12xi32> -> i32
   %src_h = view.load %plane[2] : view<12xi32> -> i32
   %pix_rel = view.load %plane[6] : view<12xi32> -> i32
   %channels = view.load %plane[8] : view<12xi32> -> i32
   // rows check: the chat program declared rows from the same size rule
-  %pf = scalar.constant {c["patch"] * c["merge"]} : i32
-  %gw = scalar.divui %dst_w, %pf : i32
-  %gh = scalar.divui %dst_h, %pf : i32
-  %expect = scalar.muli %gw, %gh : i32
+{rows_rule}
   %ok = scalar.cmpi eq, %expect, %rows32 : i32
   %ok32 = scalar.extui %ok : i1 to i32
   %bad = global.load @vision_bad_rows : buffer
@@ -402,7 +478,7 @@ func.def public @text_image_prepare_batch_v1(%state: buffer, %tags: buffer, %bat
   }}
   %h64 = scalar.extui %dst_h : i32 to i64
   %w64 = scalar.extui %dst_w : i32 to i64
-  %stage = func.call @vision_stage(%h64, %w64) : (i64, i64) -> (i32)
+{extra64}  %stage = {stage_call(c, ["%h64", "%w64"] + [f"%{k}64" for k in stage_keys(c)])}
   func.return %stage, %payload, %plan : i32, buffer, buffer
 }}
 
@@ -419,15 +495,19 @@ func.def public @text_image_collect_batch_v1(%state: buffer, %batch: ptr<@Finite
 '''
 
 
-def stages_library():
+def stages_library(c=None):
+    keys = stage_keys(c) if c else ()
+    rod = "".join(f'global.rodata.def @vision_{k}_key = bytes("{hexs("vision." + k)}")\n' for k in keys)
+    sets = "".join(f"  %{k}_k = global.load @vision_{k}_key : buffer\n  func.call @config_i64(%stage, %{k}_k, %{k}) : (i32, buffer, i64)\n" for k in keys)
+    decl = ", ".join(["%height: i64", "%width: i64"] + [f"%{k}: i64" for k in keys])
     return f'''// Encoder stage per processed image size (shared by preparation and batching).
 func.decl import("prepare") @stage(%root: buffer, %tag: i64) -> (i32)
 func.decl import("prepare") @config_i64(%stage: i32, %key: buffer, %value: i64)
 global.rodata.def @vision_root = bytes("{hexs("vision_encode")}")
 global.rodata.def @vision_height_key = bytes("{hexs("vision.height")}")
 global.rodata.def @vision_width_key = bytes("{hexs("vision.width")}")
-
-func.def public @vision_stage(%height: i64, %width: i64) -> (i32) {{
+{rod}
+func.def public @vision_stage({decl}) -> (i32) {{
   %root = global.load @vision_root : buffer
   %one = scalar.constant 1 : i64
   %stage = func.call @stage(%root, %one) : (buffer, i64) -> (i32)
@@ -435,7 +515,7 @@ func.def public @vision_stage(%height: i64, %width: i64) -> (i32) {{
   %wk = global.load @vision_width_key : buffer
   func.call @config_i64(%stage, %hk, %height) : (i32, buffer, i64)
   func.call @config_i64(%stage, %wk, %width) : (i32, buffer, i64)
-  func.return %stage : i32
+{sets}  func.return %stage : i32
 }}
 
 '''

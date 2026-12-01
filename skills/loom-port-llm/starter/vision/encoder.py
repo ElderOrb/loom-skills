@@ -7,7 +7,8 @@ except ImportError:
     gguf = None
 import gen_vision as G
 
-FAMILIES = ("gemma4v", "qwen3vl_merger", "qwen2.5vl_merger", "muse-glimmer")
+FAMILIES = ("gemma4v", "qwen3vl_merger", "qwen2.5vl_merger", "muse-glimmer", "granite4_vision")
+GRANITE = "granite4_vision"   # llava-next anyres tiles (overview + grid), SigLIP per tile, one WindowQFormer block per feature layer
 QWEN_VL = ("qwen3vl_merger", "qwen2.5vl_merger")   # 2x2-block token order, vision M-RoPE, 2x2 merge MLP
 
 def _kv(r, k, default=None):
@@ -37,6 +38,8 @@ def config(path):
     if "v.position_embd.weight" in tens:   # learned positions (Qwen2.5-VL has none: rotary only)
         c["pos_n"] = tens["v.position_embd.weight"]["shape"][1]
         if fam != "gemma4v": c["pos_n"] = int(round(math.sqrt(c["pos_n"])))
+    if fam == GRANITE:
+        return _granite_config(r, c, tens)
     c["out"] = tens["mm.input_projection.weight" if fam == "gemma4v" else "mm.2.weight"]["shape"][1]
     # Window attention: full attention in every wa_pattern-th layer, the others within window x window patches
     # (Muse-Glimmer: 4 and its position grid, plus the last layer; Qwen2.5-VL: n_wa_pattern and 112 pixels)
@@ -56,6 +59,31 @@ def config(path):
         raise SystemExit(f"STOP: deepstack layers {missing} have no v.deepstack.N.* tensors")
     c["out_row"] = c["out"] * (1 + len(c["deepstack"]))
     return c
+
+def _granite_config(r, c, tens):
+    """granite4_vision: tile size, anyres candidates, the WindowQFormer blocks (llama.cpp mtmd-model.cpp / granite4-vision.cpp)."""
+    feat = _kv(r, "clip.vision.feature_layer"); offs = _kv(r, "clip.vision.projector.spatial_offsets")
+    feat = feat if isinstance(feat, list) else [feat]; offs = offs if isinstance(offs, list) else [offs]
+    pp = _kv(r, "clip.vision.image_grid_pinpoints")
+    c.update(tile=_kv(r, "clip.vision.image_size"), pinpoints=[(pp[i], pp[i + 1]) for i in range(0, len(pp), 2)],
+             feature_layers=feat, spatial_offsets=offs, qf_window=_kv(r, "clip.vision.projector.window_side"),
+             qf_query=_kv(r, "clip.vision.projector.query_side"), qf_head=64, qf_eps=1e-12, deepstack=[], merge=2)
+    side = c["tile"] // c["patch"]
+    if len(feat) != len(offs) or c["qf_window"] != 2 * c["qf_query"] or side % c["qf_window"] or side * side != c["pos_n"] ** 2 \
+            or any(f"v.proj_blk.{b}.linear.weight" not in tens for b in range(len(feat))) or max(feat) >= c["layers"]:
+        raise SystemExit(f"STOP: granite4_vision projector layout not supported (feature layers {feat}, offsets {offs}, window "
+                         f"{c['qf_window']} / query {c['qf_query']}, tile {c['tile']} / patch {c['patch']})")
+    c["out"] = tens["v.proj_blk.0.linear.weight"]["shape"][1]
+    c["out_row"] = c["out"] * len(feat)
+    c["qf_ffn"] = tens["v.proj_blk.0.ffn_up.weight"]["shape"][1]
+    c["act"] = "silu" if _kv(r, "clip.use_silu") else "gelu_tanh"   # the SigLIP FFN (llama.cpp clip.use_gelu: tanh GELU)
+    c["out_side"] = side // c["qf_window"] * c["qf_query"]   # rows per tile: out_side^2
+    return c
+
+def granite_max_rows(c):
+    """Largest row count of one image: the overview plus the biggest unpadded candidate grid with its newlines."""
+    o = c["out_side"]
+    return o * o + max((h // c["tile"]) * o * ((w // c["tile"]) * o + 1) for w, h in c["pinpoints"])
 
 def config_st(vision):
     """The encoder config of a safetensors checkpoint's tower: cfg["vision"] as inspect_safetensors.py wrote it (st_source.py).
@@ -99,8 +127,8 @@ def build(c):
             ew = p.k(G.ew(act)); p.launch(ew, [S(f"{rows}*{N}")], [S(f"{rows}*{N}"), B(ybuf), B(ybuf)])
         if clamp_pref and (clamp_pref + ".output_min") in c["tensors"]:
             cl = p.k(G.clamp()); p.launch(cl, [S(f"{rows}*{N}")], [S(f"{rows}*{N}"), B(ybuf), W(clamp_pref + ".output_min"), W(clamp_pref + ".output_max"), B(ybuf)])
-    def norm(xbuf, ybuf, rows, width, mode, w=None, b=None):
-        nk = p.k(G.norm(width, mode, c["eps"]))
+    def norm(xbuf, ybuf, rows, width, mode, w=None, b=None, eps=None, tag=""):
+        nk = p.k(G.norm(width, mode, c["eps"] if eps is None else eps, tag))
         p.launch(nk, [S(rows)], [S(rows), B(xbuf)] + ([W(w)] if w else []) + ([W(b)] if b else []) + [B(ybuf)])
     def place(xbuf, rows, k):   # [rows, out] -> slice k of the [rows, out_row] output
         pk_ = p.k(G.place_cols(c["out"], c["out_row"], k * c["out"])); p.launch(pk_, [S(rows)], [S(rows), B(xbuf), B("out")])
@@ -116,6 +144,9 @@ def build(c):
     dual = hf3d or "v.patch_embd.weight.1" in c["tensors"]; bias = "v.patch_embd.bias" in c["tensors"]
     pe = p.k(G.patch_embed(P, E, fmt_of(c, "v.patch_embd.weight"), order, dual, bias, layout="hf3d" if hf3d else "gguf"))
     p.launch(pe, [S("T")], [S("T"), S("gw"), S("img_w"), B("pixf"), W("v.patch_embd.weight")] + ([W("v.patch_embd.weight.1")] if dual and not hf3d else []) + ([W("v.patch_embd.bias")] if bias else []) + [B("h")])
+    if fam == GRANITE:
+        _granite(p, c, lin, norm, add)
+        return p
     if fam == "gemma4v":
         pk2 = p.k(G.pos_xy(E, c["pos_n"])); p.launch(pk2, [S("T")], [S("T"), S("gw"), W("v.position_embd.weight"), B("h")])
     elif "v.position_embd.weight" in c["tensors"]:
@@ -215,4 +246,63 @@ def buffer_exprs(c):
              m_in=("Mp", E * c["merge"] ** 2, 4), m1=("Mp", hid, 4), m2=("Mp", hid, 4), out=("Mp", c.get("out_row", c["out"]), 4))
     if c.get("deepstack"):   # one projection's rows before they are placed in the wide output row
         b["dso"] = ("Mp", c["out"], 4)
+    if c["family"] == GRANITE:   # the kept feature layers and the QFormer keys (T rows), the QFormer query side (M rows)
+        for l in sorted({l for l in c["feature_layers"] if l != c["layers"] - 1}):
+            b[f"l{l}"] = ("Tp", E, 4)
+        b["ein"] = ("Tp", E, 4)
+        for n in ("qi", "qn", "sq", "sk", "sv", "so", "sa", "ca", "fd"):
+            b[n] = ("Mp", E, 4)
+        b["fu"] = ("Mp", c["qf_ffn"], 4); b["dso"] = ("Mp", c["out"], 4)
+        for n in ("m_in", "m1", "m2", "g"):
+            del b[n]
     return b
+
+def _granite(p, c, lin, norm, add):
+    """granite4_vision after the patch embedding of the stacked tiles (T = tiles * side^2 tokens, M = tiles * out_side^2
+    rows): per-tile positions, the SigLIP layers with per-tile attention (no rotary, no pre/post norm), the feature
+    layers kept, one WindowQFormer block per (feature layer, spatial offset) into its slice of the tile rows, then the
+    anyres assembly into the image's rows (R: overview, the unpadded grid rows, a newline row after each)."""
+    E, NH, D, FF = c["E"], c["NH"], c["D"], c["ffn"]; side = c["tile"] // c["patch"]; n = side * side
+    W = lambda x: ("W", x); B = lambda x: ("B", x); S = lambda x: ("S", x)
+    pk = p.k(G.pos_tile(E, n)); p.launch(pk, [S("T")], [S("T"), W("v.position_embd.weight"), B("h")])
+    last = c["layers"] - 1; keep = sorted({l for l in c["feature_layers"] if l != last})
+    for i in range(c["layers"]):
+        b = f"v.blk.{i}."
+        norm("h", "x", "T", E, "ln", b + "ln1.weight", b + "ln1.bias")
+        for nm, buf in (("attn_q", "q"), ("attn_k", "k"), ("attn_v", "v")):
+            lin("x", E, E, b + nm + ".weight", buf, "T", bias=b + nm + ".bias")
+        ak = p.k(G.attention_seg_lds(D, NH, E, D ** -0.5, n, n) if n % 64 == 0 else G.attention(D, NH, E, 0, 0, 0, D ** -0.5, qseg=n, kseg=n))
+        p.launch(ak, [S("T")], [S("T"), S("gw"), B("q"), B("k"), B("v"), B("o")])
+        lin("o", E, E, b + "attn_out.weight", "a", "T", bias=b + "attn_out.bias"); add("h", "a", "T", E)
+        norm("h", "x", "T", E, "ln", b + "ln2.weight", b + "ln2.bias")
+        lin("x", E, FF, b + "ffn_up.weight", "f", "T", act=c["act"], bias=b + "ffn_up.bias")
+        lin("f", FF, E, b + "ffn_down.weight", "a", "T", bias=b + "ffn_down.bias"); add("h", "a", "T", E)
+        if i in keep:
+            ck = p.k(G.copy()); p.launch(ck, [S(f"T*{E}")], [S(f"T*{E}"), B("h"), B(f"l{i}")])
+    hq, qe, win, qs, QF, out = c["qf_head"], c["qf_eps"], c["qf_window"], c["qf_query"], c["qf_ffn"], c["out"]
+    for bi, (layer, off) in enumerate(zip(c["feature_layers"], c["spatial_offsets"])):
+        b = f"v.proj_blk.{bi}."
+        norm("h" if layer == last else f"l{layer}", "x", "T", E, "ln", b + "norm.weight", b + "norm.bias")
+        gk = p.k(G.qf_gather(E, side, win, "copy")); p.launch(gk, [S("T")], [S("T"), B("x"), W(b + "img_pos"), B("ein")])
+        gk = p.k(G.qf_gather(E, side, qs, "avg" if off < 0 else f"pick{off}")); p.launch(gk, [S("M")], [S("M"), B("x"), W(b + "query"), B("qi")])
+        norm("qi", "qn", "M", E, "ln", b + "post_norm.weight", b + "post_norm.bias", eps=qe, tag="_qf")
+        for nm, buf in (("self_attn_q", "sq"), ("self_attn_k", "sk"), ("self_attn_v", "sv")):
+            lin("qn", E, E, b + nm + ".weight", buf, "M", bias=b + nm + ".bias")
+        ak = p.k(G.attention(hq, E // hq, E, 0, 0, 0, hq ** -0.5, qseg=qs * qs, kseg=qs * qs))
+        p.launch(ak, [S("M")], [S("M"), S("gw"), B("sq"), B("sk"), B("sv"), B("so")])
+        lin("so", E, E, b + "self_attn_out.weight", "sa", "M", bias=b + "self_attn_out.bias"); add("sa", "qn", "M", E)
+        norm("sa", "sa", "M", E, "ln", b + "self_attn_norm.weight", b + "self_attn_norm.bias", eps=qe, tag="_qf")
+        lin("sa", E, E, b + "cross_attn_q.weight", "sq", "M", bias=b + "cross_attn_q.bias")
+        lin("ein", E, E, b + "cross_attn_k.weight", "k", "T", bias=b + "cross_attn_k.bias")
+        lin("ein", E, E, b + "cross_attn_v.weight", "v", "T", bias=b + "cross_attn_v.bias")
+        ak = p.k(G.attention(hq, E // hq, E, 0, 0, 0, hq ** -0.5, qseg=qs * qs, kseg=win * win))
+        p.launch(ak, [S("M")], [S("M"), S("gw"), B("sq"), B("k"), B("v"), B("so")])
+        lin("so", E, E, b + "cross_attn_out.weight", "ca", "M", bias=b + "cross_attn_out.bias"); add("ca", "sa", "M", E)
+        norm("ca", "ca", "M", E, "ln", b + "cross_attn_norm.weight", b + "cross_attn_norm.bias", eps=qe, tag="_qf")
+        lin("ca", E, QF, b + "ffn_up.weight", "fu", "M", act="gelu_erf", bias=b + "ffn_up.bias")
+        lin("fu", QF, E, b + "ffn_down.weight", "fd", "M", bias=b + "ffn_down.bias"); add("fd", "ca", "M", E)
+        norm("fd", "fd", "M", E, "ln", b + "ffn_norm.weight", b + "ffn_norm.bias", eps=qe, tag="_qf")
+        lin("fd", E, out, b + "linear.weight", "dso", "M", bias=b + "linear.bias")
+        pp = p.k(G.place_perm(out, c["out_row"], bi * out, c["out_side"], qs)); p.launch(pp, [S("M")], [S("M"), B("dso"), B("out")])
+    ak = p.k(G.anyres_assemble(c["out_row"], c["tensors"]["v.image_newline"]["shape"][0], c["out_side"]))
+    p.launch(ak, [S("R")], [S("R"), S("gx"), S("uw"), S("uox"), S("uoy"), B("out"), W("v.image_newline"), B("final")])

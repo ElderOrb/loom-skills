@@ -34,6 +34,9 @@ def run(src, cases, d):
             defined = set(re.findall(r"(?m)^kernel\.def\b[^\n]*?\s@([\w.]+)\(", text))
             text = re.sub(r"(kernel\.launch @)([\w.]+)(?=\[)", lambda m: m.group(1) + (m.group(2) + "_rdna4" if m.group(2) + "_rdna4" in defined else m.group(2)), text)
     open(os.path.join(d, "combined.loom"), "w").write(text)
+    if os.environ.get("VISION_TEST_EMIT"):   # write the module as EMIT.loom for another runner (a DevLab kbench suite), do not run it
+        open(os.path.join(d, os.environ["VISION_TEST_EMIT"] + ".loom"), "w").write(text)
+        return True
     r = subprocess.run([os.path.join(BIN, "loom-test"), "combined.loom", "--device=amdgpu", "--file-output-root=."], cwd=d, capture_output=True, text=True)
     try: res = json.loads(r.stdout)
     except ValueError:

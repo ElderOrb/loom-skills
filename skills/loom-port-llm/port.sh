@@ -335,8 +335,9 @@ grep -q "^FAIL\|Traceback" ktest.log && { echo "STOP: kernel tests failed (ktest
 fi
 vmm=$("$T" -c "import json; print((json.load(open('cfg.json')).get('vision') or {}).get('mmproj', ''))")
 if [ -n "$vmm" ]; then   # vision kernels vs NumPy, then the whole encoder vs ref_vit.py at a small size
-  side=$("$T" -c "import sys; sys.path.insert(0, '$K/vision'); import encoder, preprocess as P; c = encoder.config('$vmm'); print(4 * c['patch'] * P.FAMILY[c['family']]['merge'])")
-  VENV=$venv "$K/vision/tests/run_tests.sh" "$vmm" "$side" "$side" > vtest.log 2>&1; rc=$?; grep -c "^PASS" vtest.log | sed 's/^/vision kernel tests passed: /'; tail -1 vtest.log
+  # H W: a square of 4 x 4 merged patches; anyres (granite4_vision): a 4:3 source image (an overview + 2 x 2 tiles, unpadded rows)
+  hw=$("$T" -c "import sys; sys.path.insert(0, '$K/vision'); import encoder, preprocess as P; c = encoder.config('$vmm'); s = 4 * c['patch'] * P.FAMILY[c['family']]['merge'] if c['family'] in P.FAMILY else 0; print(f'{s} {s}' if s else '480 640')")
+  VENV=$venv "$K/vision/tests/run_tests.sh" "$vmm" $hw > vtest.log 2>&1; rc=$?; grep -c "^PASS" vtest.log | sed 's/^/vision kernel tests passed: /'; tail -1 vtest.log
   [ $rc = 0 ] || { echo "STOP: vision tests failed (vtest.log); see the loom-kb vision node (`kb.py route --facets vision`)"; exit 5; }
 fi
 
@@ -419,7 +420,7 @@ if [ $rc = 7 ]; then   # the model never thinks: thinking never (verified agains
   VENV=$venv "$S/serve.sh" port "$port" amdgpu "$mem" pkg/model.json || exit 4
   smoke; rc=$?
 fi
-[ $rc = 0 ] || exit 6
+[ $rc = 0 ] || { [ "${SMOKE_SOFT:-0}" = 1 ] && echo "smoke failed (SMOKE_SOFT=1: continuing so the gates show why)"; } || exit 6
 # Speculative decoding must not change a single token: the same package with drafting off is the reference
 # (loom-benchmark/scripts/spec_check.py). One model is loaded at a time.
 draft=$("$T" -c "import json; print(json.load(open('pkg/llm_config.json')).get('draft') or {})" 2>/dev/null)

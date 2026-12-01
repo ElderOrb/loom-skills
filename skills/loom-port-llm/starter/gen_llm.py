@@ -2621,6 +2621,9 @@ def fuse_gdn_norm_row_scale(program):
 # and after trunk layer k < n, g_deepstack adds slice k + 1 to the residual of image inputs and renormalizes their h
 # (llama.cpp qwen3vl.cpp: deepstack_out = l_out + inp_embd[(k + 1) * n_embd ...]). Text inputs are untouched.
 DEEPSTACK = int((VISION or {}).get("deepstack") or 0)
+# (trunk layer, slice) pairs: Qwen3-VL adds slice k + 1 after layer k; granite4_vision's deepstack_mapping names its own
+# layers (cfg["vision"]["deepstack_map"]: slice k before layer il, i.e. after layer il - 1; add_vision.py)
+DEEPSTACK_MAP = [tuple(x) for x in (VISION or {}).get("deepstack_map") or [(i, i + 1) for i in range(DEEPSTACK)]]
 if DEEPSTACK:
     NORMS += f"""
 // x[t] += feature slice %level of image input t; h[t] = rmsnorm(x[t]) * w_next (image inputs only).
@@ -2684,12 +2687,12 @@ kernel.def export("g_deepstack") @g_deepstack(%tokens: index) {{
 
 
 def deepstack_wiring(program):
-    """After the closing g_post_add_norm of trunk layers 0 .. DEEPSTACK-1 (it wrote x and h), launch g_deepstack."""
-    for i in range(DEEPSTACK):
+    """After the closing g_post_add_norm of each DEEPSTACK_MAP trunk layer (it wrote x and h), launch g_deepstack with its slice."""
+    for i, level in DEEPSTACK_MAP:
         a = re.search(rf"  // ---- layer {i}[ \n]", program).start(); b = re.search(rf"  // ---- layer {i + 1}[ \n]", program).start()
         m = list(re.finditer(r"  kernel\.launch @g_post_add_norm\[%t\]\(%t, %y, %\w+, %x, (%\w+), %h\) : [^\n]*\n", program[a:b]))[-1]
         at = a + m.end()
-        program = (program[:at] + f"  %ds_level_{i} = index.constant {i + 1} : index\n"
+        program = (program[:at] + f"  %ds_level_{i} = index.constant {level} : index\n"
                    f"  kernel.launch @g_deepstack[%t](%t, %ds_level_{i}, %tokens, %metadata, %info, {m.group(1)}, %x, %h) : [index](index, index, buffer, buffer, buffer, view<{H}xf32>, buffer, buffer)\n"
                    + program[at:])
     return program

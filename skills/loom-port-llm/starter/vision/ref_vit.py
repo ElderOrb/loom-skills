@@ -222,6 +222,73 @@ def bilinear_hp(grid, oh, ow):
     fy = (ys - y0)[:, None, None]; fx = (xs - x0)[None, :, None]; g = grid
     return ((g[y0][:, x0] * (1 - fx) + g[y0][:, x1] * fx) * (1 - fy) + (g[y1][:, x0] * (1 - fx) + g[y1][:, x1] * fx) * fy).astype(np.float32)
 
+def win_index(side, win):
+    """raster -> window order of a side x side grid split into win x win windows: out[w*win*win + p] = raster index."""
+    n = side // win
+    return np.array([(wy * win + iy) * side + wx * win + ix for wy in range(n) for wx in range(n) for iy in range(win) for ix in range(win)])
+
+def granite4_vision(W, KV, img, normalized=False, grid=None, unpad=None):
+    """Granite Vision (llama.cpp granite4-vision.cpp). img: float32 [n_tiles * S, S, 3], tiles stacked on Y (the overview
+    first). SigLIP per tile (no rotary, no pre/post norm), then one WindowQFormer block per feature layer: LayerNorm, 8x8
+    windows (+ img_pos) as keys, a 2x downsample (2x2 mean, or the strided pick at an offset) in 4x4 windows (+ query) as
+    queries, self-attention, cross-attention, FFN (erf GELU), post-norms (eps 1e-12), back to raster, linear. The block
+    outputs are concatenated along features. grid (gx, gy) + unpad (uw, uh, ox, oy): the anyres assembly (overview rows,
+    then the unpadded tile grid row by row with a newline row after each)."""
+    P = KV["clip.vision.patch_size"]; E = KV["clip.vision.embedding_length"]; NH = KV["clip.vision.attention.head_count"]
+    eps = KV.get("clip.vision.attention.layer_norm_epsilon", 1e-6); D = E // NH; S = img.shape[1]; side = S // P
+    x = img if normalized else (img - np.array(KV["clip.vision.image_mean"], np.float32)) / np.array(KV["clip.vision.image_std"], np.float32)
+    nt = x.shape[0] // S; n = side * side
+    patches = x.reshape(nt * side, P, side, P, 3).transpose(0, 2, 4, 1, 3).reshape(nt * n, 3 * P * P)
+    h = patches @ W["v.patch_embd.weight"].reshape(E, -1).T + W["v.patch_embd.bias"]
+    h = (h.reshape(nt, n, E) + W["v.position_embd.weight"].reshape(n, E)).reshape(nt * n, E)
+    def attn(q, k, v, nh, qseg, kseg):   # block-diagonal attention: query segment i sees key segment i
+        d = q.shape[1] // nh; out = np.empty_like(q)
+        for s in range(q.shape[0] // qseg):
+            qs = q[s * qseg:(s + 1) * qseg].reshape(qseg, nh, d).transpose(1, 0, 2)
+            ks = k[s * kseg:(s + 1) * kseg].reshape(kseg, nh, d).transpose(1, 0, 2); vs = v[s * kseg:(s + 1) * kseg].reshape(kseg, nh, d).transpose(1, 0, 2)
+            sc = qs @ ks.transpose(0, 2, 1) / math.sqrt(d); sc -= sc.max(-1, keepdims=True); a = np.exp(sc); a /= a.sum(-1, keepdims=True)
+            out[s * qseg:(s + 1) * qseg] = (a @ vs).transpose(1, 0, 2).reshape(qseg, -1)
+        return out
+    nb = len({k.split(".")[2] for k in W if k.startswith("v.blk.")}); outs = {}
+    feat = KV["clip.vision.feature_layer"]; feat = feat if isinstance(feat, list) else [feat]
+    for i in range(nb):
+        p = f"v.blk.{i}."
+        cur = ln(h, W[p + "ln1.weight"], W[p + "ln1.bias"], eps)
+        q, k, v = (Lin(W, p + nm)(cur) for nm in ("attn_q", "attn_k", "attn_v"))
+        h = h + Lin(W, p + "attn_out")(attn(q, k, v, NH, n, n))
+        cur = ln(h, W[p + "ln2.weight"], W[p + "ln2.bias"], eps)
+        h = tr(f"layer_out-{i}", h + Lin(W, p + "ffn_down")(gelu_tanh(Lin(W, p + "ffn_up")(cur))))
+        if i in feat: outs[i] = h
+    offs = KV["clip.vision.projector.spatial_offsets"]; win = KV["clip.vision.projector.window_side"]; qs = KV["clip.vision.projector.query_side"]
+    ns = side // win * qs; nwin = (side // win) ** 2; ew = win_index(side, win); qw = win_index(ns, qs); unw = np.argsort(qw)
+    streams = []
+    for b, (layer, off) in enumerate(zip(feat, offs)):
+        p = f"v.proj_blk.{b}."
+        xb = ln(outs[layer], W[p + "norm.weight"], W[p + "norm.bias"], eps).reshape(nt, side, side, E)
+        enc = xb.reshape(nt, n, E)[:, ew].reshape(nt, nwin, win * win, E) + W[p + "img_pos"].reshape(win * win, E)
+        if off < 0:
+            d = xb.reshape(nt, ns, 2, ns, 2, E).mean((2, 4))
+        else:
+            d = xb[:, (off >> 1) & 1::2, off & 1::2]
+        qin = d.reshape(nt, ns * ns, E)[:, qw].reshape(nt, nwin, qs * qs, E) + W[p + "query"].reshape(qs * qs, E)
+        qn = ln(qin.reshape(-1, E), W[p + "post_norm.weight"], W[p + "post_norm.bias"], 1e-12)
+        enc = enc.reshape(-1, E); L = qs * qs; K = win * win
+        a = attn(Lin(W, p + "self_attn_q")(qn), Lin(W, p + "self_attn_k")(qn), Lin(W, p + "self_attn_v")(qn), E // 64, L, L)
+        sa = ln(Lin(W, p + "self_attn_out")(a) + qn, W[p + "self_attn_norm.weight"], W[p + "self_attn_norm.bias"], 1e-12)
+        a = attn(Lin(W, p + "cross_attn_q")(sa), Lin(W, p + "cross_attn_k")(enc), Lin(W, p + "cross_attn_v")(enc), E // 64, L, K)
+        ca = ln(Lin(W, p + "cross_attn_out")(a) + sa, W[p + "cross_attn_norm.weight"], W[p + "cross_attn_norm.bias"], 1e-12)
+        f = Lin(W, p + "ffn_down")(gelu_erf(Lin(W, p + "ffn_up")(ca))) + ca
+        f = ln(f, W[p + "ffn_norm.weight"], W[p + "ffn_norm.bias"], 1e-12)
+        streams.append(tr(f"proj_{b}", Lin(W, p + "linear")(f.reshape(nt, ns * ns, E)[:, unw].reshape(-1, E))))
+    out = np.concatenate(streams, -1).reshape(nt, ns * ns, -1)
+    if grid is None:
+        return out.reshape(-1, out.shape[-1])
+    gx, gy = grid; uw, uh, ox, oy = unpad; C = out.shape[-1]
+    g = out[1:].reshape(gy, gx, ns, ns, C).transpose(0, 2, 1, 3, 4).reshape(gy * ns, gx * ns, C)[oy:oy + uh, ox:ox + uw]
+    nl = np.tile(W["v.image_newline"].reshape(-1), C // W["v.image_newline"].size)
+    g = np.concatenate([g, np.broadcast_to(nl, (uh, 1, C))], 1).reshape(-1, C)
+    return np.concatenate([out[0], g], 0)
+
 ENCODERS = {"muse-glimmer": lambda W, KV, img: muse_glimmer(W, KV, img, normalized=True), "gemma4v": gemma4v, "qwen3vl_merger": lambda W, KV, img: qwen_vl(W, KV, img, normalized=True)}
 ENCODERS["qwen2.5vl_merger"] = ENCODERS["qwen3vl_merger"]
 
