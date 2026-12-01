@@ -584,6 +584,7 @@ def derive(template_text, bos="", eos=""):
         at = two.index(chat["assistant_prefix"], two.index("USERPROBE1")) + len(chat["assistant_prefix"])
         two = two[:at] + "ASSTPROBE1" + two[at:]
         notes.append("an assistant turn with tool calls renders no content")
+    pre_asst = two[:two.index("ASSTPROBE1")]   # up to the content: the turn's prefix and think framing
     turn = two[two.index("ASSTPROBE1"):]
     if "get_weather(city=" in turn:
         # Pythonic calls (LFM2): <|tool_call_start|>[f(a='x', b=3), g()]<|tool_call_end|>
@@ -637,6 +638,21 @@ def derive(template_text, bos="", eos=""):
         start2 = two.index("<tool_call>", end1)
         chat["call_separator"] = two[end1:start2]
         end2 = two.index("</tool_call>", start2) + len("</tool_call>")
+    if not chat.get("calls_drop_content"):
+        # A turn with calls and EMPTY content (the agent loop): a template that frames the content slot itself (Granite: the
+        # content's own "\n" before <tool_call>) still prints that framing, so the calls start after call_lead, not at
+        # the content's end. Present only when the empty turn has text between its prefix and the first call.
+        try:
+            empty = T.render([{"role": "user", "content": "USERPROBE1"}, calls_msg("", [CALL1]),
+                              {"role": "tool", "tool_call_id": "call_0", "content": "TOOLPROBE1"}], tools=TOOLS)
+        except ProbeError:
+            empty = ""
+        marker = (chat["calls_open"] if chat["call_format"] == "pythonic"
+                  else '{"name": "get_weather"' if chat["call_format"] == "json" else "<tool_call>")
+        at = empty.find(marker, len(pre_asst)) if empty.startswith(pre_asst) and marker else -1
+        if at > len(pre_asst) and not empty[len(pre_asst):at].strip():   # whitespace only: tags there are the think framing's
+            chat["call_lead"] = empty[len(pre_asst):at]
+            notes.append(f"an assistant turn with calls and no content prints {chat['call_lead']!r} before the calls (call_lead)")
     after_calls = two[end2:]
     if not after_calls.startswith(asst_suffix(chat)):
         raise ProbeError(f"assistant turn with calls is not closed by the suffix: {after_calls[:80]!r}")
@@ -739,7 +755,7 @@ def simulate(chat, messages, tools=None, gen=False, enable_thinking=None, reason
                 think = chat["think_open"] + chat["think_close"]
             calls = render_calls(chat, m.get("tool_calls") or [])
             text = "" if calls and chat.get("calls_drop_content") else text
-            sep = chat["content_call_separator"] if text and calls else ""
+            sep = chat["content_call_separator"] if text and calls else (chat.get("call_lead", "") if calls else "")
             out += chat["assistant_prefix"] + think + text + sep + calls + asst_suffix(chat)
         elif role == "user":
             out += chat["user_prefix"] + text + chat["suffix"]
@@ -907,7 +923,7 @@ def raw_alternatives(chat, message, finished, thinking=None, prompt=None):
     if not (calls and chat.get("call_prefix_token")):
         return []
     content = message.get("content") or ""
-    base = content + (chat["content_call_separator"] if content else "") + calls
+    base = content + (chat["content_call_separator"] if content else chat.get("call_lead", "")) + calls
     return [base, content + chat["call_prefix_token"] + calls]
 
 

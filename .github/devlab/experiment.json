@@ -1,21 +1,20 @@
 {
- "_comment": "Qwen3.8-Flash-Next published card (vision + MTP draft depth 3, on-demand PLE K=0, native 262144 context, --pool_backing=fixed): kernel tests on the GPU with a probe (one request, GTT, dmesg), and the full gate set (quick gates incl. spec + vision + full-context admission) against llama.cpp b1371; Loom and llama.cpp take turns (the GGUF is 104 GiB).",
- "card": "loom-fun/unsloth-Qwen3.8-Flash-Next-loom",
- "memory_bytes": 100000000000,
- "kit": "qwen4exp",
+ "_comment": "Granite starter changes (granite multipliers, interleaved RoPE at head_dim 64) on the GPU before the Granite GGUF is hosted: the published Qwen2.5-0.5B card (head_dim 64, 7 query heads per KV head, projection biases) rebuilt from this checkout's starter with the interleaved (norm) RoPE and the four Granite multipliers injected, then the starter's kernel tests against NumPy (g_qk_rope_store with the folded query scale, g_post_add_norm* with residual_scale, g_embed with embed_scale, the logits export with logit_divisor, the attention chains). The output of the rebuilt package is not meaningful (the weights are another model's); only the kernel tests are. plain-ktest is the control: the same rebuild without the injected config.",
+ "card": "loom-fun/bartowski-Qwen2.5-0.5B-Instruct-loom",
+ "memory_bytes": 12000000000,
+ "kit": null,
  "llamacpp": "b1371",
  "variants": [
   {
-   "name": "fn-mtp-ktest-probe",
-   "memory_bytes": "none",
-   "serve_args": ["--pool_backing=fixed"],
-   "steps": ["ktest", "probe"]
+   "name": "granite-scales-ktest",
+   "build": {},
+   "config": {"rope_type": "norm", "embed_scale": 12.0, "residual_scale": 0.2199999988079071, "q_scale": 0.125, "logit_divisor": 10.0},
+   "steps": ["ktest"]
   },
   {
-   "name": "fn-mtp-full",
-   "memory_bytes": "none",
-   "serve_args": ["--pool_backing=fixed"],
-   "steps": ["gates:full"]
+   "name": "plain-ktest",
+   "build": {},
+   "steps": ["ktest"]
   }
  ]
 }

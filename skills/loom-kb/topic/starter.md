@@ -58,6 +58,8 @@ Kernel inventory:
   Content before a call ends without `content_call_separator`: the template prints it between content and
   calls, so returning it doubled it in the next turn's rendering and broke history reuse (`@content_until`;
   streaming withholds trailing whitespace until it is known not to precede a call).
+  `call_lead` (chat_probe-derived, absent unless needed): framing a template prints before the calls of an assistant turn with
+  EMPTY content (Granite: the content slot's `\n`); `patch_call_lead` in build.py adds it, other packages are unchanged.
 - Reasoning is rendered for assistant turns after the last user message, as the Qwen templates do.
   A new user turn therefore re-renders earlier turns without reasoning; inside a tool loop the previous
   turn is reused entirely (`prompt_tokens_details.cached_tokens`). loom-serve resumes a retained row only

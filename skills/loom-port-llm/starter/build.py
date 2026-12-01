@@ -458,6 +458,22 @@ def patch_role_suffixes(text):
                "  %separator = scf.select %separate, %separator_value, %empty : buffer\n  %suffix = global.load @assistant_suffix : buffer\n")
 
 
+def patch_call_lead(text):
+    """control.loom for templates whose assistant turn with tool calls and EMPTY content still prints framing before the
+    first call (chat.call_lead, Granite: "\n" from the content slot): chat_message and complete_text put it where content
+    and content_call_separator would be. Without the field control.loom is unchanged."""
+    text = sub(text, 'global.rodata.def @call_separator = bytes("@@HEX_CALL_SEPARATOR@@")\n',
+               'global.rodata.def @call_lead = bytes("@@HEX_CALL_LEAD@@")\n\nglobal.rodata.def @call_separator = bytes("@@HEX_CALL_SEPARATOR@@")\n')
+    old = "scf.select %separate, %separator_value, %empty : buffer\n"
+    assert text.count(old) == 2, text.count(old)
+    for ind in ("        ", "  "):
+        o = f"{ind}%separator = {old}"
+        assert text.count(o) == 1, (ind, text.count(o))
+        text = text.replace(o, f"{ind}%lead_value = global.load @call_lead : buffer\n{ind}%lead = scf.select %has_calls, %lead_value, %empty : buffer\n"
+                               f"{ind}%separator = scf.select %separate, %separator_value, %lead : buffer\n")
+    return text
+
+
 def patch_history_think_off(text):
     """control.loom for templates that show reasoning in history only with thinking on and render every assistant turn
     as think_close alone with it off (chat.history_think_off "close", Laguna: '<assistant></think>answer'). Without
@@ -789,7 +805,7 @@ subs = {
     "@@HEX_TOOLS_SYSTEM_SEPARATOR@@": hx(chat["tools_system_separator"]),
     "@@HEX_TOOL_TURN_PREFIX@@": hx(chat["tool_turn_prefix"]), "@@HEX_TOOL_ITEM_PREFIX@@": hx(chat["tool_item_prefix"]),
     "@@HEX_TOOL_ITEM_SUFFIX@@": hx(chat["tool_item_suffix"]), "@@HEX_TOOL_TURN_SUFFIX@@": hx(chat["tool_turn_suffix"]),
-    "@@HEX_CONTENT_CALL_SEPARATOR@@": hx(chat["content_call_separator"]), "@@HEX_CALL_SEPARATOR@@": hx(chat["call_separator"]),
+    "@@HEX_CONTENT_CALL_SEPARATOR@@": hx(chat["content_call_separator"]), "@@HEX_CALL_LEAD@@": hx(chat.get("call_lead", "")), "@@HEX_CALL_SEPARATOR@@": hx(chat["call_separator"]),
     "@@HEX_CALL_MARKER@@": hx(chat.get("call_marker", "<tool_call>")),
     "@@DEFAULT_TEMPERATURE@@": repr(float(a.temperature)), "@@DEFAULT_TOP_P@@": repr(float(a.top_p)), "@@DEFAULT_TOP_K@@": str(a.top_k),
     "@@CALL_FORMAT@@": str(CALL_FORMATS[chat.get("base_call_format", "hermes") if custom_chat else chat["call_format"]]),
@@ -825,6 +841,8 @@ for name in ("prepare", "control", "storage", "service"):
         text = patch_no_tools(text)
     if name == "control" and ("system_suffix" in chat or "assistant_suffix" in chat):
         text = patch_role_suffixes(text)
+    if name == "control" and chat.get("call_lead"):
+        text = patch_call_lead(text)
     if name == "control" and chat.get("history_think_off") == "close":
         text = patch_history_think_off(text)
     if name == "control" and chat["terminal"] and chat["suffix"].startswith(chat["terminal"]) and chat["suffix"] != chat["terminal"] \
