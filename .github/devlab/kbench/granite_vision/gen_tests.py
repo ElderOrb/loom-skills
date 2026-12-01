@@ -28,9 +28,12 @@ for v in ["base"] + [v for v in sys.argv[3:] if v == "old"]:
     subprocess.run([sys.executable, os.path.join(V, "test_encoder.py"), "--nowrite", mm, h, w],
                    env=dict(env, VISION_TEST_EMIT="test_encoder", **(OLD if v == "old" else {})), check=True, cwd=V)
     enc = os.path.join(OUT, "encoder")
+    pre = "" if v == "base" else v + "_"   # each variant's inputs under its own names (the plans number their arrays differently)
     for f in glob.glob(os.path.join(enc, "*.npy")):
-        os.replace(f, os.path.join(OUT, os.path.basename(f)))
+        os.replace(f, os.path.join(OUT, pre + os.path.basename(f)))
     text = open(os.path.join(enc, "test_encoder.loom")).read()
+    if pre:
+        text = text.replace('path("', 'path("' + pre)
     if v == "base":
         open(os.path.join(OUT, "test_encoder.loom"), "w").write(text)
     open(os.path.join(OUT, "bench.loom" if v == "base" else f"bench_{v}.loom"), "w").write(text + "\ncheck.benchmark<@t_encoder_granite4_vision> @encoder_bm\n")
