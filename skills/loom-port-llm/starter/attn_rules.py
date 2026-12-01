@@ -29,7 +29,15 @@ ATTN_MT_FROM = int(os.environ.get("ATTN_MT_FROM", "1024"))   # ... from this pos
 # 8 KV heads +8 % (Llama-3.2-3B), +21 % (Qwen3-4B DFlash), 2x (Qwen3-8B); 4 KV heads 0 % (Qwen2.5-7B), -15 % (Flint DFlash);
 # 2 KV heads -6 % (Qwen2.5-1.5B) to -27 % (Qwen2.5-0.5B, head_dim 64); 1 KV head -17 % decode_2k (gemma-3-1b).
 GQA_U = int(os.environ.get("ATTN_GQA_U", "8"))   # keys per block of the K/V-once body (decode_32k, same runner, nodraft: Qwen3-30B-A3B kv4 35.2 -> 36.5 (+3.7 %), Qwen3-8B kv8 22.9 -> 23.2 (+1.5 %) vs 16)
+# per-target: the gfx12 twin reads ATTN_GQA_U__RDNA4. hrx-loom 0.3.0 spills the d256 G=8 body (q + acc of 8 heads, 8 keys of K and V: 256 VGPRs)
+# 4x more inside the key loop than 0.2.0 (325 vs 82 scratch ops per block); 4 keys per block fit without spills on both SDKs.
+GQA_U_RDNA4 = int(twin_env(os.environ).get("ATTN_GQA_U", "8"))
 ATTN_MT_MIN_KV = int(os.environ.get("ATTN_MT_MIN_KV", "8"))   # KV heads from which the span path is taken
+
+
+def gqa_u(twin=False):
+    """Keys per block of the K/V-once body of the gfx11 kernel, or of its gfx12 twin."""
+    return GQA_U_RDNA4 if twin else GQA_U
 
 
 def paged(U):
