@@ -66,14 +66,32 @@ func.def inline @expert_down_publish_input(%arena: buffer, %thread: index, %valu
 
 // Two lanes fetch adjacent original K32 blocks for each weight row. Headers
 // and codes stay packed until consumption, avoiding a decoded global bank.
-func.def inline @expert_down_fetch(%q8: i1, %weight: buffer, %row_origin: offset, %stage: index, %part: index) -> (vector<8xi32>, vector<2xi32>) {
+func.def inline @expert_down_fetch(%q8: i1, %q4nl: i1, %weight: buffer, %row_origin: offset, %stage: index, %part: index) -> (vector<8xi32>, vector<2xi32>) {
   %c2 = index.constant 2 : index
   %block = index.madd %stage, %c2, %part : index
   %q51_bytes = index.constant 24 : offset
   %q8_bytes = index.constant 34 : offset
-  %block_bytes = scf.select %q8, %q8_bytes, %q51_bytes : offset
+  %q4nl_bytes = index.constant 18 : offset
+  %dense_bytes = scf.select %q8, %q8_bytes, %q51_bytes : offset
+  %block_bytes = scf.select %q4nl, %q4nl_bytes, %dense_bytes : offset
   %relative = index.scale %block, %block_bytes : index, offset -> offset
   %origin = index.add %row_origin, %relative : offset
+  %codes, %header = scf.if %q4nl -> (vector<8xi32>, vector<2xi32>) {
+    // One F16 scale, then 16 payload bytes. The upper header word stays zero so
+    // the shared coefficient reader derives a zero bias without a special case.
+    %scale_bytes = index.constant 2 : offset
+    %code_origin = index.add %origin, %scale_bytes : offset
+    %scale_view = buffer.view %weight[%origin] : buffer -> view<1xi16>
+    %code_view = buffer.view %weight[%code_origin] : buffer -> view<4xi32>
+    %scale_bits = view.load %scale_view[0] : view<1xi16> -> i16
+    %scale = scalar.extui %scale_bits : i16 to i32
+    %header_seed = vector.splati 0 : vector<2xi32>
+    %header = vector.insert %scale into %header_seed[0] : i32, vector<2xi32>
+    %packed = vector.load %code_view[0] : view<4xi32> -> vector<4xi32>
+    %unused = vector.splati 0 : vector<4xi32>
+    %codes = vector.concat<0> %packed, %unused : vector<4xi32>, vector<4xi32> -> vector<8xi32>
+    scf.yield %codes, %header : vector<8xi32>, vector<2xi32>
+  } else {
   %codes, %header = scf.if %q8 -> (vector<8xi32>, vector<2xi32>) {
     %scale_bytes = index.constant 2 : offset
     %code_origin = index.add %origin, %scale_bytes : offset
@@ -96,6 +114,8 @@ func.def inline @expert_down_fetch(%q8: i1, %weight: buffer, %row_origin: offset
     %unused = vector.splati 0 : vector<4xi32>
     %codes = vector.concat<0> %packed, %unused : vector<4xi32>, vector<4xi32> -> vector<8xi32>
     scf.yield %codes, %header : vector<8xi32>, vector<2xi32>
+  }
+  scf.yield %codes, %header : vector<8xi32>, vector<2xi32>
   }
   func.return %codes, %header : vector<8xi32>, vector<2xi32>
 }
@@ -142,7 +162,8 @@ func.def inline @expert_down_publish_weight(%q8: i1, %arena: buffer, %thread: in
   func.return
 }
 
-func.def inline @expert_down_coefficients(%q8: i1, %arena: buffer, %part: index, %half: index) -> (vector<16xf16>) {
+func.def inline @expert_down_coefficients(%q8: i1, %q4nl: i1, %arena: buffer, %part: index, %half: index) -> (vector<16xf16>) {
+  %c0 = index.constant 0 : index
   %c2 = index.constant 2 : index
   %c4 = index.constant 4 : index
   %c16 = index.constant 16 : index
@@ -173,6 +194,27 @@ func.def inline @expert_down_coefficients(%q8: i1, %arena: buffer, %part: index,
     %bytes = vector.bitcast %words : vector<4xi32> to vector<16xi8>
     scf.yield %bytes : vector<16xi8>
   } else {
+    %affine_codes = scf.if %q4nl -> (vector<16xi8>) {
+      // Same slot addressing as Q5_1, then a nibble split instead of the
+      // separate high-bit plane. The nibbles are codebook *indices*: kvalues_iq4nl
+      // maps them to the signed values -127..113, so the map must happen before
+      // the scale is applied. %half picks which half this fragment consumes.
+      %row_group = index.div %column, %c4 : index
+      %rotation = index.rem %row_group, %c2 : index
+      %slot = index.xori %part, %rotation : index
+      %view = buffer.view %arena[%codes_origin] : buffer -> view<128x2x4xi32>
+      %words = vector.load %view[%column, %slot, 0] : view<128x2x4xi32> -> vector<4xi32>
+      %payload = vector.bitcast %words : vector<4xi32> to vector<16xi8>
+      %nibble_mask = vector.splati 15 : vector<16xi8>
+      %nibble_shift = vector.splati 4 : vector<16xi8>
+      %lower = vector.andi %payload, %nibble_mask : vector<16xi8>
+      %upper = vector.shrui %payload, %nibble_shift : vector<16xi8>
+      %second = index.cmp ne, %half, %c0 : index
+      %indices = scf.select %second, %upper, %lower : vector<16xi8>
+      %codebook = vector.constanti [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113] : vector<16xi8>
+      %nl_codes = vector.table.lookup %codebook[%indices] : vector<16xi8>, vector<16xi8> -> vector<16xi8>
+      scf.yield %nl_codes : vector<16xi8>
+    } else {
     %row_group = index.div %column, %c4 : index
     %rotation = index.rem %row_group, %c2 : index
     %slot = index.xori %part, %rotation : index
@@ -183,6 +225,8 @@ func.def inline @expert_down_coefficients(%q8: i1, %arena: buffer, %part: index,
     %high_word = view.load %high_view[%part, %column] : view<2x128xi32> -> i32
     %decoded = func.call @ggml_q5_1_unpack_codes16(%bytes, %high_word, %half) : (vector<16xi8>, i32, index) -> (vector<16xi8>)
     scf.yield %decoded : vector<16xi8>
+    }
+    scf.yield %affine_codes : vector<16xi8>
   }
   %wide = vector.sitofp %codes : vector<16xi8> to vector<16xf32>
   %scale_half = scalar.fptrunc %scale : f32 to f16
@@ -194,7 +238,7 @@ func.def inline @expert_down_coefficients(%q8: i1, %arena: buffer, %part: index,
   func.return %coefficients : vector<16xf16>
 }
 
-func.def inline @expert_down_compute(%q8: i1, %arena: buffer, %live: index, %accumulator: vector<8x8xf32>) -> (vector<8x8xf32>) {
+func.def inline @expert_down_compute(%q8: i1, %q4nl: i1, %arena: buffer, %live: index, %accumulator: vector<8x8xf32>) -> (vector<8x8xf32>) {
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
   %c2 = index.constant 2 : index
@@ -208,7 +252,7 @@ func.def inline @expert_down_compute(%q8: i1, %arena: buffer, %live: index, %acc
   %second_half = index.cmp ne, %half, %c0 : index
   %operand_view = buffer.view %arena[%origin] : buffer -> view<8x129x8xf16>
   %result = scf.for %block32 = [%c0 to %c2 step %c1](%accumulators = %accumulator : vector<8x8xf32>) -> (vector<8x8xf32>) unroll schedule(linear) {
-    %narrow = func.call @expert_down_coefficients(%q8, %arena, %block32, %half) : (i1, buffer, index, index) -> (vector<16xf16>)
+    %narrow = func.call @expert_down_coefficients(%q8, %q4nl, %arena, %block32, %half) : (i1, i1, buffer, index, index) -> (vector<16xf16>)
     %first_chunk = index.mul %block32, %c4 : index
     %second_chunk = index.add %first_chunk, %c1 : index
     %third_chunk = index.add %first_chunk, %c2 : index
@@ -258,7 +302,7 @@ func.def inline @expert_down_compute(%q8: i1, %arena: buffer, %live: index, %acc
 // operand-retirement barrier, this storage holds two successive 64x130 BF16
 // result tiles for coalesced scatter. Publishing one half at a time fits inside
 // the 22656-byte Q5_1 or 25728-byte Q8 operand arena, without a global temporary.
-func.def public inline @expert_down_stream(%q8: i1, %input_arg: buffer, %tasks_arg: buffer, %weight_arg: buffer, %output_arg: buffer) {
+func.def public inline @expert_down_stream(%q8: i1, %q4nl: i1, %input_arg: buffer, %tasks_arg: buffer, %weight_arg: buffer, %output_arg: buffer) {
   %input, %tasks, %weight, %output = buffer.assume.noalias %input_arg, %tasks_arg, %weight_arg, %output_arg : buffer, buffer, buffer, buffer
   %capacity = config.get @flash_next.token_count : index
   %c0 = index.constant 0 : index
@@ -280,7 +324,9 @@ func.def public inline @expert_down_stream(%q8: i1, %input_arg: buffer, %tasks_a
   %records_origin = index.constant 4 : offset
   %q51_row_bytes = index.constant 480 : offset
   %q8_row_bytes = index.constant 680 : offset
-  %row_bytes = scf.select %q8, %q8_row_bytes, %q51_row_bytes : offset
+  %q4nl_row_bytes = index.constant 360 : offset
+  %dense_row_bytes = scf.select %q8, %q8_row_bytes, %q51_row_bytes : offset
+  %row_bytes = scf.select %q4nl, %q4nl_row_bytes, %dense_row_bytes : offset
   %q51_arena = index.constant 22656 : offset
   %q8_arena = index.constant 25728 : offset
   %arena_bytes = scf.select %q8, %q8_arena, %q51_arena : offset
@@ -332,13 +378,13 @@ func.def public inline @expert_down_stream(%q8: i1, %input_arg: buffer, %tasks_a
       scf.yield %next_ids, %next_live : vector<4xi32>, vector<4xi1>
     }
     %result = scf.for %stage = [%c0 to %c10 step %c1](%accumulators = %accumulator_seed : vector<8x8xf32>) -> (vector<8x8xf32>) pipeline(%c2) {
-      %codes, %metadata = func.call @expert_down_fetch(%q8, %weight, %weight_origin, %stage, %weight_part) : (i1, buffer, offset, index, index) -> (vector<8xi32>, vector<2xi32>)
+      %codes, %metadata = func.call @expert_down_fetch(%q8, %q4nl, %weight, %weight_origin, %stage, %weight_part) : (i1, i1, buffer, offset, index, index) -> (vector<8xi32>, vector<2xi32>)
       %activations = func.call @expert_down_input(%input, %ids, %masks, %stage, %thread) : (buffer, vector<4xi32>, vector<4xi1>, index, index) -> (vector<4x8xbf16>)
       func.call @expert_down_publish_weight(%q8, %arena, %thread, %codes, %metadata) : (i1, buffer, index, vector<8xi32>, vector<2xi32>)
       func.call @expert_down_publish_input(%arena, %thread, %activations) : (buffer, index, vector<4x8xbf16>)
       // Publish the current operands to every wave before matrix reads.
       kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-      %next = func.call @expert_down_compute(%q8, %arena, %live, %accumulators) : (i1, buffer, index, vector<8x8xf32>) -> (vector<8x8xf32>)
+      %next = func.call @expert_down_compute(%q8, %q4nl, %arena, %live, %accumulators) : (i1, i1, buffer, index, vector<8x8xf32>) -> (vector<8x8xf32>)
       // Retire all readers before the next stage overwrites shared storage.
       kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
       scf.yield %next : vector<8x8xf32>

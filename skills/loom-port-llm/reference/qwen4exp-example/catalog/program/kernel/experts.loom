@@ -10,9 +10,13 @@ func.decl @flash_next_token_count(%epoch: buffer, %capacity: index) -> (index)
 
 func.decl @flash_next_qk_pair_partial(%q5_encoding: i1, %width: index, %token: index, %row: index, %lane: index, %stride: index, %input: buffer, %gate_weight: buffer, %up_weight: buffer) -> (f32, f32)
 
+func.decl @flash_next_iq4nl_partial(%width: index, %token: index, %row: index, %lane: index, %stride: index, %input: buffer, %weight: buffer) -> (f32)
+
 func.decl @flash_next_q51_partial(%width: index, %token: index, %row: index, %lane: index, %stride: index, %input: buffer, %weight: buffer) -> (f32)
 
 func.decl @flash_next_q8_partial(%width: index, %token: index, %row: index, %lane: index, %stride: index, %input: buffer, %weight: buffer) -> (f32)
+
+func.decl @flash_next_q6k_partial(%width: index, %token: index, %row: index, %lane: index, %stride: index, %input: buffer, %weight: buffer) -> (f32)
 
 func.def public inline @expert_swiglu(%gate: f32, %up: f32) -> (bf16) {
   %c1 = scalar.constant 1.0 : f32
@@ -116,7 +120,7 @@ kernel.def target(@flash_next_expert_wave32) @expert_gate_up_q5k(%neural_enabled
   kernel.return
 }
 
-func.def inline @expert_down_body(%q8_weights: i1, %span_arg: buffer, %input_arg: buffer, %ids_arg: buffer, %weight_arg: buffer, %output_arg: buffer) {
+func.def inline @expert_down_body(%q8_weights: i1, %q4nl_weights: i1, %span_arg: buffer, %input_arg: buffer, %ids_arg: buffer, %weight_arg: buffer, %output_arg: buffer) {
   %span, %input, %ids, %weight, %output = buffer.assume.noalias %span_arg, %input_arg, %ids_arg, %weight_arg, %output_arg : buffer, buffer, buffer, buffer, buffer
   %tokens = config.get @flash_next.token_count : index
   %end = func.call @flash_next_token_count(%span, %tokens) : (buffer, index) -> (index)
@@ -141,12 +145,18 @@ func.def inline @expert_down_body(%q8_weights: i1, %span_arg: buffer, %input_arg
     %expert = index.assume %expert_index [range(%expert_index, 0, 511)] : index
     %row = index.madd %expert, %width, %feature : index
     %input_row = index.madd %token, %c10, %slot : index
-    %partial = scf.if %q8_weights -> (f32) {
-      %value = func.call @flash_next_q8_partial(%input_width, %input_row, %row, %lane, %stride, %input, %weight) : (index, index, index, index, index, buffer, buffer) -> (f32)
+    %partial = scf.if %q4nl_weights -> (f32) {
+      %value = func.call @flash_next_iq4nl_partial(%input_width, %input_row, %row, %lane, %stride, %input, %weight) : (index, index, index, index, index, buffer, buffer) -> (f32)
       scf.yield %value : f32
     } else {
-      %value = func.call @flash_next_q51_partial(%input_width, %input_row, %row, %lane, %stride, %input, %weight) : (index, index, index, index, index, buffer, buffer) -> (f32)
-      scf.yield %value : f32
+      %dense = scf.if %q8_weights -> (f32) {
+        %value = func.call @flash_next_q8_partial(%input_width, %input_row, %row, %lane, %stride, %input, %weight) : (index, index, index, index, index, buffer, buffer) -> (f32)
+        scf.yield %value : f32
+      } else {
+        %value = func.call @flash_next_q51_partial(%input_width, %input_row, %row, %lane, %stride, %input, %weight) : (index, index, index, index, index, buffer, buffer) -> (f32)
+        scf.yield %value : f32
+      }
+      scf.yield %dense : f32
     }
     %sum = kernel.subgroup.reduce<addf> %partial : f32
     %leader = index.cmp eq, %lane, %c0 : index
@@ -170,7 +180,8 @@ kernel.def target(@flash_next_expert_wave32) @expert_down_q51(%neural_enabled: i
   kernel.launch.config workgroups(%active_groups, %tokens, %selected) workgroup_size(%threads, %c1, %c1) : index
 } launch(%span_arg: buffer, %input_arg: buffer, %ids_arg: buffer, %weight_arg: buffer, %output_arg: buffer) {
   %q8_weights = scalar.constant false : i1
-  func.call @expert_down_body(%q8_weights, %span_arg, %input_arg, %ids_arg, %weight_arg, %output_arg) : (i1, buffer, buffer, buffer, buffer, buffer)
+  %q4nl_weights = scalar.constant false : i1
+  func.call @expert_down_body(%q8_weights, %q4nl_weights, %span_arg, %input_arg, %ids_arg, %weight_arg, %output_arg) : (i1, i1, buffer, buffer, buffer, buffer, buffer)
   kernel.return
 }
 
@@ -185,7 +196,24 @@ kernel.def target(@flash_next_expert_wave32) @expert_down_q8(%neural_enabled: i1
   kernel.launch.config workgroups(%active_groups, %tokens, %selected) workgroup_size(%threads, %c1, %c1) : index
 } launch(%span_arg: buffer, %input_arg: buffer, %ids_arg: buffer, %weight_arg: buffer, %output_arg: buffer) {
   %q8_weights = scalar.constant true : i1
-  func.call @expert_down_body(%q8_weights, %span_arg, %input_arg, %ids_arg, %weight_arg, %output_arg) : (i1, buffer, buffer, buffer, buffer, buffer)
+  %q4nl_weights = scalar.constant false : i1
+  func.call @expert_down_body(%q8_weights, %q4nl_weights, %span_arg, %input_arg, %ids_arg, %weight_arg, %output_arg) : (i1, i1, buffer, buffer, buffer, buffer, buffer)
+  kernel.return
+}
+
+kernel.def target(@flash_next_expert_wave32) @expert_down_iq4nl(%neural_enabled: i1) {
+  %groups = index.constant 640 : index
+  %tokens = config.get @flash_next.token_count : index
+  %selected = index.constant 10 : index
+  %threads = index.constant 128 : index
+  %c1 = index.constant 1 : index
+  %c0_index = index.constant 0 : index
+  %active_groups = scf.select %neural_enabled, %groups, %c0_index : index
+  kernel.launch.config workgroups(%active_groups, %tokens, %selected) workgroup_size(%threads, %c1, %c1) : index
+} launch(%span_arg: buffer, %input_arg: buffer, %ids_arg: buffer, %weight_arg: buffer, %output_arg: buffer) {
+  %q8_weights = scalar.constant false : i1
+  %q4nl_weights = scalar.constant true : i1
+  func.call @expert_down_body(%q8_weights, %q4nl_weights, %span_arg, %input_arg, %ids_arg, %weight_arg, %output_arg) : (i1, i1, buffer, buffer, buffer, buffer, buffer)
   kernel.return
 }
 
@@ -213,8 +241,8 @@ kernel.def target(@flash_next_expert_wave32) @shared_gate_up(%neural_enabled: i1
     %width = index.constant 2560 : index
     %origin = index.constant 0 : offset
     %row = index.madd %group, %c4, %wave : index
-    %gate_partial = func.call @flash_next_q8_partial(%width, %token, %row, %lane, %stride, %input, %gate_weight) : (index, index, index, index, index, buffer, buffer) -> (f32)
-    %up_partial = func.call @flash_next_q8_partial(%width, %token, %row, %lane, %stride, %input, %up_weight) : (index, index, index, index, index, buffer, buffer) -> (f32)
+    %gate_partial = func.call @flash_next_q6k_partial(%width, %token, %row, %lane, %stride, %input, %gate_weight) : (index, index, index, index, index, buffer, buffer) -> (f32)
+    %up_partial = func.call @flash_next_q6k_partial(%width, %token, %row, %lane, %stride, %input, %up_weight) : (index, index, index, index, index, buffer, buffer) -> (f32)
     %gate = kernel.subgroup.reduce<addf> %gate_partial : f32
     %up = kernel.subgroup.reduce<addf> %up_partial : f32
     %leader = index.cmp eq, %lane, %c0 : index

@@ -17,6 +17,8 @@ func.decl @flash_next_qk_pair_rows_partial(%q5: i1, %width: index, %rows: vector
 
 func.decl @flash_next_q51_output_pair_partial(%width: index, %rows: vector<4xi32>, %live: index, %row: index, %lane: index, %stride: index, %input: buffer, %weight: buffer) -> (vector<4xf32>, vector<4xf32>)
 
+func.decl @flash_next_iq4nl_rows_partial(%width: index, %rows: vector<4xi32>, %live: index, %row: index, %lane: index, %stride: index, %input: buffer, %weight: buffer) -> (vector<4xf32>)
+
 func.decl @flash_next_q8_rows_partial(%width: index, %rows: vector<4xi32>, %live: index, %row: index, %lane: index, %stride: index, %input: buffer, %weight: buffer) -> (vector<4xf32>)
 
 // A table has at most one record per route and at most one partial record
@@ -262,7 +264,7 @@ kernel.def target(@flash_next_expert_bucket_wave32) @expert_bucket_gate_up_q8(%n
   kernel.return
 }
 
-func.def inline @expert_bucket_down_body(%q8: i1, %input_arg: buffer, %tasks_arg: buffer, %weight_arg: buffer, %output_arg: buffer) {
+func.def inline @expert_bucket_down_body(%q8: i1, %q4nl: i1, %input_arg: buffer, %tasks_arg: buffer, %weight_arg: buffer, %output_arg: buffer) {
   %input, %tasks, %weight, %output = buffer.assume.noalias %input_arg, %tasks_arg, %weight_arg, %output_arg : buffer, buffer, buffer, buffer
   %tokens = config.get @flash_next.token_count : index
   %features = index.constant 2560 : index
@@ -272,7 +274,10 @@ func.def inline @expert_bucket_down_body(%q8: i1, %input_arg: buffer, %tasks_arg
   %c2 = index.constant 2 : index
   // Q5_1 shares activation loads and affine input sums across adjacent outputs.
   // The format is a specialization constant; Q8 retains its single-output wave.
-  %outputs_per_wave = scf.select %q8, %c1, %c2 : index
+  // IQ4_NL produces one output per wave, like Q8: the nibble decode is per
+  // block and pairing would duplicate it.
+  %single_output = scalar.ori %q8, %q4nl : i1
+  %outputs_per_wave = scf.select %single_output, %c1, %c2 : index
   %outputs_per_group = index.mul %c4, %outputs_per_wave : index
   %multiple_outputs = index.cmp eq, %outputs_per_wave, %c2 : index
   %c10 = index.constant 10 : index
@@ -309,13 +314,20 @@ func.def inline @expert_bucket_down_body(%q8: i1, %input_arg: buffer, %tasks_arg
     %live = index.assume %live_value [range(%live_value, 1, 4)] : index
     %routes = vector.load %records[%task, 2] : view<[%record_capacity]x6xi32> -> vector<4xi32>
     %row = index.madd %expert, %features, %feature : index
-    %partial, %partial_next = scf.if %q8 -> (vector<4xf32>, vector<4xf32>) {
+    %partial, %partial_next = scf.if %q4nl -> (vector<4xf32>, vector<4xf32>) {
+      %value = func.call @flash_next_iq4nl_rows_partial(%width, %routes, %live, %row, %lane, %stride, %input, %weight) : (index, vector<4xi32>, index, index, index, index, buffer, buffer) -> (vector<4xf32>)
+      %c0_4xf32 = vector.splatf 0.0 : vector<4xf32>
+      scf.yield %value, %c0_4xf32 : vector<4xf32>, vector<4xf32>
+    } else {
+    %dense_partial, %dense_next = scf.if %q8 -> (vector<4xf32>, vector<4xf32>) {
       %value = func.call @flash_next_q8_rows_partial(%width, %routes, %live, %row, %lane, %stride, %input, %weight) : (index, vector<4xi32>, index, index, index, index, buffer, buffer) -> (vector<4xf32>)
       %c0_4xf32 = vector.splatf 0.0 : vector<4xf32>
       scf.yield %value, %c0_4xf32 : vector<4xf32>, vector<4xf32>
     } else {
       %value, %next_value = func.call @flash_next_q51_output_pair_partial(%width, %routes, %live, %row, %lane, %stride, %input, %weight) : (index, vector<4xi32>, index, index, index, index, buffer, buffer) -> (vector<4xf32>, vector<4xf32>)
       scf.yield %value, %next_value : vector<4xf32>, vector<4xf32>
+    }
+    scf.yield %dense_partial, %dense_next : vector<4xf32>, vector<4xf32>
     }
     %sums = kernel.subgroup.reduce<addf> %partial : vector<4xf32>
     %sums_next = scf.if %multiple_outputs -> (vector<4xf32>) {
@@ -357,7 +369,8 @@ kernel.def target(@flash_next_expert_bucket_wave32) @expert_bucket_down_q51(%neu
   kernel.launch.config workgroups(%active_groups, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
 } launch(%input_arg: buffer, %tasks_arg: buffer, %weight_arg: buffer, %output_arg: buffer) {
   %q8 = scalar.constant false : i1
-  func.call @expert_bucket_down_body(%q8, %input_arg, %tasks_arg, %weight_arg, %output_arg) : (i1, buffer, buffer, buffer, buffer)
+  %q4nl = scalar.constant false : i1
+  func.call @expert_bucket_down_body(%q8, %q4nl, %input_arg, %tasks_arg, %weight_arg, %output_arg) : (i1, i1, buffer, buffer, buffer, buffer)
   kernel.return
 }
 
@@ -370,6 +383,21 @@ kernel.def target(@flash_next_expert_bucket_wave32) @expert_bucket_down_q8(%neur
   kernel.launch.config workgroups(%active_groups, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
 } launch(%input_arg: buffer, %tasks_arg: buffer, %weight_arg: buffer, %output_arg: buffer) {
   %q8 = scalar.constant true : i1
-  func.call @expert_bucket_down_body(%q8, %input_arg, %tasks_arg, %weight_arg, %output_arg) : (i1, buffer, buffer, buffer, buffer)
+  %q4nl = scalar.constant false : i1
+  func.call @expert_bucket_down_body(%q8, %q4nl, %input_arg, %tasks_arg, %weight_arg, %output_arg) : (i1, i1, buffer, buffer, buffer, buffer)
+  kernel.return
+}
+
+kernel.def target(@flash_next_expert_bucket_wave32) @expert_bucket_down_iq4nl(%neural_enabled: i1) {
+  %workers = index.constant 1280 : index
+  %threads = index.constant 128 : index
+  %c1 = index.constant 1 : index
+  %c0_index = index.constant 0 : index
+  %active_groups = scf.select %neural_enabled, %workers, %c0_index : index
+  kernel.launch.config workgroups(%active_groups, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%input_arg: buffer, %tasks_arg: buffer, %weight_arg: buffer, %output_arg: buffer) {
+  %q8 = scalar.constant false : i1
+  %q4nl = scalar.constant true : i1
+  func.call @expert_bucket_down_body(%q8, %q4nl, %input_arg, %tasks_arg, %weight_arg, %output_arg) : (i1, i1, buffer, buffer, buffer, buffer)
   kernel.return
 }

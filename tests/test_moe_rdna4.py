@@ -11,7 +11,7 @@ import gen_gemm  # noqa: E402
 import gen_moe  # noqa: E402
 import gen_moe_lfm  # noqa: E402
 
-CASES = [("q4_k", "swiglu", {}), ("q6_k", "store", {}), ("mxfp4", "swiglu", dict(fused=True, bias=True)), ("q4_k+q6_k", "swiglu", {}),
+CASES = [("q4_k", "swiglu", {}), ("q6_k", "store", {}), ("iq4_nl", "store", {}), ("mxfp4", "swiglu", dict(fused=True, bias=True)), ("q4_k+q6_k", "swiglu", {}),
          ("q8_0", "store", {}), ("q5_0", "swiglu", {})]
 
 

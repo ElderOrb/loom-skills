@@ -6,10 +6,21 @@ func.decl @ggml_q4_k_load_chunk16(%weight: buffer, %row_byte_base: offset, %bloc
 
 func.decl @ggml_q5_k_load_chunk16(%weight: buffer, %row_byte_base: offset, %block: index, %group: index, %half: index) -> (vector<16xi8>, f32, f32)
 
+func.decl @ggml_iq4_nl_block(%input: buffer, %block_origin: offset) -> (vector<32xi8>, f32)
+
 // Unsigned code expansion is independent of the activation row. Consumers can
 // retain these exact BF16 values while contracting several rows with one chunk.
 func.def inline @flash_next_affine_codes(%codes: vector<16xi8>) -> (vector<16xbf16>) {
   %code_values = vector.uitofp %codes : vector<16xi8> to vector<16xf32>
+  %exact_codes = vector.fptrunc %code_values : vector<16xf32> to vector<16xbf16>
+  func.return %exact_codes : vector<16xbf16>
+}
+
+
+// IQ4_NL codes are already signed output values from the codebook, so widening
+// is signed rather than unsigned: -127 stays -127, not 129.
+func.def inline @flash_next_iq4nl_codes(%codes: vector<16xi8>) -> (vector<16xbf16>) {
+  %code_values = vector.sitofp %codes : vector<16xi8> to vector<16xf32>
   %exact_codes = vector.fptrunc %code_values : vector<16xf32> to vector<16xbf16>
   func.return %exact_codes : vector<16xbf16>
 }
@@ -129,6 +140,107 @@ func.def public inline @flash_next_q51_partial(%width: index, %token: index, %ro
     scf.yield %next : f32
   }
   func.return %result : f32
+}
+
+
+// IQ4_NL shares the Q5_1 walk shape: 32 values per block, two 16-value halves
+// selected by %half. The block is 18 bytes (one F16 scale, 16 payload bytes) and
+// the decoder applies the nonlinear codebook itself, so the bias term is zero.
+func.def public inline @flash_next_iq4nl_partial(%width: index, %token: index, %row: index, %lane: index, %stride: index, %input: buffer, %weight: buffer) -> (f32) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %block_bytes = index.constant 18 : offset
+  %element_bytes = index.constant 2 : offset
+  %block_count = index.div %width, %c32 : index
+  %row_bytes = index.scale %block_count, %block_bytes : index, offset -> offset
+  %weight_origin = index.scale %row, %row_bytes : index, offset -> offset
+  %input_row_bytes = index.scale %width, %element_bytes : index, offset -> offset
+  %input_origin = index.scale %token, %input_row_bytes : index, offset -> offset
+  %input_view = buffer.view %input[%input_origin] : buffer -> view<[%block_count]x32xbf16>
+  %c0_f32 = scalar.constant 0.0 : f32
+  %result = scf.for %block = [%lane to %block_count step %stride](%accumulator = %c0_f32 : f32) -> (f32) {
+    %block_add = index.scale %block, %block_bytes : index, offset -> offset
+    %block_origin = index.add %weight_origin, %block_add : offset
+    %all_codes, %scale = func.call @ggml_iq4_nl_block(%weight, %block_origin) : (buffer, offset) -> (vector<32xi8>, f32)
+    %next = scf.for %half = [%c0 to %c2 step %c1](%partial = %accumulator : f32) -> (f32) unroll schedule(linear) {
+      %begin = index.mul %half, %c16 : index
+      %second_half = index.cmp ne, %half, %c0 : index
+      %half_codes = scf.if %second_half -> (vector<16xi8>) {
+        %upper = vector.slice %all_codes[16] : vector<32xi8> -> vector<16xi8>
+        scf.yield %upper : vector<16xi8>
+      } else {
+        %lower = vector.slice %all_codes[0] : vector<32xi8> -> vector<16xi8>
+        scf.yield %lower : vector<16xi8>
+      }
+      %values = vector.load %input_view[%block, %begin] : view<[%block_count]x32xbf16> -> vector<16xbf16>
+      %exact_codes = func.call @flash_next_affine_codes(%half_codes) : (vector<16xi8>) -> (vector<16xbf16>)
+      %contribution = func.call @flash_next_affine_dot16(%exact_codes, %values, %scale, %c0_f32) : (vector<16xbf16>, vector<16xbf16>, f32, f32) -> (f32)
+      %sum = scalar.addf %partial, %contribution : f32
+      scf.yield %sum : f32
+    }
+    scf.yield %next : f32
+  }
+  func.return %result : f32
+}
+
+// IQ4_NL over up to four routed rows, one output feature per wave. Same walk as
+// @flash_next_q8_rows_partial with an 18-byte block and the nonlinear codebook.
+// Decoding the whole 32-value block once and splitting it halves the number of
+// scale reads compared with decoding per half.
+func.def public inline @flash_next_iq4nl_rows_partial(%width: index, %rows: vector<4xi32>, %live: index, %row: index, %lane: index, %stride: index, %input: buffer, %weight: buffer) -> (vector<4xf32>) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c16 = index.constant 16 : index
+  %block_width = index.constant 32 : index
+  %block_bytes = index.constant 18 : offset
+  %input_block_bytes = index.constant 64 : offset
+  %element_bytes = index.constant 2 : offset
+  %blocks = index.div %width, %block_width : index
+  %row_bytes = index.scale %blocks, %block_bytes : index, offset -> offset
+  %weight_origin = index.scale %row, %row_bytes : index, offset -> offset
+  %input_row_bytes = index.scale %width, %element_bytes : index, offset -> offset
+  %c0_f32 = scalar.constant 0.0 : f32
+  %initial = vector.splatf 0.0 : vector<4xf32>
+  %result = scf.for %block = [%lane to %blocks step %stride](%sums = %initial : vector<4xf32>) -> (vector<4xf32>) {
+    %block_delta = index.scale %block, %block_bytes : index, offset -> offset
+    %block_origin = index.add %weight_origin, %block_delta : offset
+    %all_codes, %scale = func.call @ggml_iq4_nl_block(%weight, %block_origin) : (buffer, offset) -> (vector<32xi8>, f32)
+    %lower = vector.slice %all_codes[0] : vector<32xi8> -> vector<16xi8>
+    %upper = vector.slice %all_codes[16] : vector<32xi8> -> vector<16xi8>
+    %lower_values = func.call @flash_next_iq4nl_codes(%lower) : (vector<16xi8>) -> (vector<16xbf16>)
+    %upper_values = func.call @flash_next_iq4nl_codes(%upper) : (vector<16xi8>) -> (vector<16xbf16>)
+    %input_delta = index.scale %block, %input_block_bytes : index, offset -> offset
+    %next_sums = scf.for %ordinal = [%c0 to %c4 step %c1](%current = %sums : vector<4xf32>) -> (vector<4xf32>) unroll schedule(linear) {
+      %active = index.cmp ult, %ordinal, %live : index
+      %next = scf.if %active -> (vector<4xf32>) {
+        %row_word = vector.extract %rows[%ordinal] : vector<4xi32> -> i32
+        %row_value = index.cast %row_word : i32 to index
+        %input_row = index.assume %row_value [range(%row_value, 0, 327679)] : index
+        %input_row_origin = index.scale %input_row, %input_row_bytes : index, offset -> offset
+        %input_origin = index.add %input_row_origin, %input_delta : offset
+        %view = buffer.view %input[%input_origin] : buffer -> view<32xbf16>
+        %lower_inputs = vector.load %view[0] : view<32xbf16> -> vector<16xbf16>
+        %upper_inputs = vector.load %view[16] : view<32xbf16> -> vector<16xbf16>
+        %lower_dot = func.call @flash_next_affine_dot16(%lower_values, %lower_inputs, %scale, %c0_f32) : (vector<16xbf16>, vector<16xbf16>, f32, f32) -> (f32)
+        %upper_dot = func.call @flash_next_affine_dot16(%upper_values, %upper_inputs, %scale, %c0_f32) : (vector<16xbf16>, vector<16xbf16>, f32, f32) -> (f32)
+        %block_dot = scalar.addf %lower_dot, %upper_dot : f32
+        %prior = vector.extract %current[%ordinal] : vector<4xf32> -> f32
+        %sum = scalar.addf %prior, %block_dot : f32
+        %updated = vector.insert %sum into %current[%ordinal] : f32, vector<4xf32>
+        scf.yield %updated : vector<4xf32>
+      } else {
+        scf.yield %current : vector<4xf32>
+      }
+      scf.yield %next : vector<4xf32>
+    }
+    scf.yield %next_sums : vector<4xf32>
+  }
+  func.return %result : vector<4xf32>
 }
 
 // Up to four routed activation rows share each paired QK weight chunk. Only

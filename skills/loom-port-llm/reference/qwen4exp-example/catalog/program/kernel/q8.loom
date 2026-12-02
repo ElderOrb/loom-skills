@@ -4,6 +4,7 @@
 
 func.decl @ggml_q8_0_load_block(%input: buffer, %scale_origin: offset, %code_origin: offset) -> (vector<32xi8>, f32)
 
+
 // A Q8 block has one half scale and 32 signed byte codes. Their independently
 // supplied origins permit interleaved blocks or separate scale/code planes.
 // Every signed byte is exactly representable in BF16. The conversion preserves

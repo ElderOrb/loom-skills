@@ -20,44 +20,80 @@ func.decl @ggml_q5_1_unpack_codes16(%packed: vector<16xi8>, %high_word: i32, %ha
 
 func.decl @ggml_q8_0_load_chunk16(%input: buffer, %scale_origin: offset, %code_origin: offset) -> (vector<16xi8>, f32)
 
+func.decl @ggml_iq4_nl_block(%input: buffer, %block_origin: offset) -> (vector<32xi8>, f32)
+
+func.decl @ggml_q6_k_load_chunk16(%weight: buffer, %row_origin: offset, %block: index, %group: index, %half: index) -> (vector<16xi8>, f32, f32)
+
 // Integer codes fit exactly in BF16. Scale and bias stay F32, and each K32
 // block applies them to a code dot and an activation sum before accumulation.
-func.def inline @expert_affine_coefficients(%down: i1, %q8: i1, %q5: i1, %weight: buffer, %row_origin: offset, %block32: index, %half: index) -> (vector<16xbf16>, f32, f32) {
-  %codes, %scale, %bias = scf.if %q8 -> (vector<16xi8>, f32, f32) {
-    %block_bytes = index.constant 34 : offset
-    %header_bytes = index.constant 2 : offset
-    %half_bytes = index.constant 16 : offset
-    %relative = index.scale %block32, %block_bytes : index, offset -> offset
-    %block_origin = index.add %row_origin, %relative : offset
-    %payload_origin = index.add %block_origin, %header_bytes : offset
-    %half_relative = index.scale %half, %half_bytes : index, offset -> offset
-    %code_origin = index.add %payload_origin, %half_relative : offset
-    %codes, %scale = func.call @ggml_q8_0_load_chunk16(%weight, %block_origin, %code_origin) : (buffer, offset, offset) -> (vector<16xi8>, f32)
-    %c0_f32 = scalar.constant 0.0 : f32
-    scf.yield %codes, %scale, %c0_f32 : vector<16xi8>, f32, f32
+// IQ4_NL supplies its own nonlinear codebook, so it needs no bias term: the
+// decoder already maps nibbles to signed values. Its 18-byte block packs one
+// F16 scale and 16 nibble bytes covering 32 values, and the two halves the
+// caller selects are the low and high nibbles of the same payload.
+func.def inline @expert_affine_coefficients(%down: i1, %q8: i1, %q5: i1, %q4nl: i1, %q6k: i1, %weight: buffer, %row_origin: offset, %block32: index, %half: index) -> (vector<16xbf16>, f32, f32) {
+  %c0 = index.constant 0 : index
+  %codes, %scale, %bias = scf.if %q6k -> (vector<16xi8>, f32, f32) {
+    %q6_eight = index.constant 8 : index
+    %q6_block = index.div %block32, %q6_eight : index
+    %q6_group = index.rem %block32, %q6_eight : index
+    %q6_codes, %q6_scale, %q6_bias = func.call @ggml_q6_k_load_chunk16(%weight, %row_origin, %q6_block, %q6_group, %half) : (buffer, offset, index, index, index) -> (vector<16xi8>, f32, f32)
+    scf.yield %q6_codes, %q6_scale, %q6_bias : vector<16xi8>, f32, f32
   } else {
-    %codes, %scale, %bias = scf.if %down -> (vector<16xi8>, f32, f32) {
-      %block_bytes = index.constant 24 : offset
-      %relative = index.scale %block32, %block_bytes : index, offset -> offset
-      %block_origin = index.add %row_origin, %relative : offset
-      %packed, %high, %scale, %bias = func.call @ggml_q5_1_load_block(%weight, %block_origin) : (buffer, offset) -> (vector<16xi8>, i32, f32, f32)
-      %codes = func.call @ggml_q5_1_unpack_codes16(%packed, %high, %half) : (vector<16xi8>, i32, index) -> (vector<16xi8>)
-      scf.yield %codes, %scale, %bias : vector<16xi8>, f32, f32
-    } else {
-      %c8 = index.constant 8 : index
-      %block = index.div %block32, %c8 : index
-      %group = index.rem %block32, %c8 : index
-      %codes, %scale, %minimum = scf.if %q5 -> (vector<16xi8>, f32, f32) {
-        %codes, %scale, %minimum = func.call @ggml_q5_k_load_chunk16(%weight, %row_origin, %block, %group, %half) : (buffer, offset, index, index, index) -> (vector<16xi8>, f32, f32)
-        scf.yield %codes, %scale, %minimum : vector<16xi8>, f32, f32
+    %nl_codes, %nl_scale, %nl_bias = scf.if %q4nl -> (vector<16xi8>, f32, f32) {
+      %nl_block_bytes = index.constant 18 : offset
+      %nl_relative = index.scale %block32, %nl_block_bytes : index, offset -> offset
+      %nl_origin = index.add %row_origin, %nl_relative : offset
+      %nl_block_codes, %nl_block_scale = func.call @ggml_iq4_nl_block(%weight, %nl_origin) : (buffer, offset) -> (vector<32xi8>, f32)
+      %nl_high = index.cmp ne, %half, %c0 : index
+      %nl_half = scf.if %nl_high -> (vector<16xi8>) {
+        %nl_upper = vector.slice %nl_block_codes[16] : vector<32xi8> -> vector<16xi8>
+        scf.yield %nl_upper : vector<16xi8>
       } else {
-        %codes, %scale, %minimum = func.call @ggml_q4_k_load_chunk16(%weight, %row_origin, %block, %group, %half) : (buffer, offset, index, index, index) -> (vector<16xi8>, f32, f32)
-        scf.yield %codes, %scale, %minimum : vector<16xi8>, f32, f32
+        %nl_lower = vector.slice %nl_block_codes[0] : vector<32xi8> -> vector<16xi8>
+        scf.yield %nl_lower : vector<16xi8>
       }
-      %bias = scalar.negf %minimum : f32
-      scf.yield %codes, %scale, %bias : vector<16xi8>, f32, f32
+      %nl_zero = scalar.constant 0.0 : f32
+      scf.yield %nl_half, %nl_block_scale, %nl_zero : vector<16xi8>, f32, f32
+    } else {
+      %affine_codes, %affine_scale, %affine_bias = scf.if %q8 -> (vector<16xi8>, f32, f32) {
+        %block_bytes = index.constant 34 : offset
+        %header_bytes = index.constant 2 : offset
+        %half_bytes = index.constant 16 : offset
+        %relative = index.scale %block32, %block_bytes : index, offset -> offset
+        %block_origin = index.add %row_origin, %relative : offset
+        %payload_origin = index.add %block_origin, %header_bytes : offset
+        %half_relative = index.scale %half, %half_bytes : index, offset -> offset
+        %code_origin = index.add %payload_origin, %half_relative : offset
+        %q8_codes, %q8_scale = func.call @ggml_q8_0_load_chunk16(%weight, %block_origin, %code_origin) : (buffer, offset, offset) -> (vector<16xi8>, f32)
+        %c0_f32 = scalar.constant 0.0 : f32
+        scf.yield %q8_codes, %q8_scale, %c0_f32 : vector<16xi8>, f32, f32
+      } else {
+        %affine_down_codes, %affine_down_scale, %affine_down_bias = scf.if %down -> (vector<16xi8>, f32, f32) {
+          %down_block_bytes = index.constant 24 : offset
+          %down_relative = index.scale %block32, %down_block_bytes : index, offset -> offset
+          %down_block_origin = index.add %row_origin, %down_relative : offset
+          %down_packed, %down_high, %down_scale, %down_bias = func.call @ggml_q5_1_load_block(%weight, %down_block_origin) : (buffer, offset) -> (vector<16xi8>, i32, f32, f32)
+          %down_codes = func.call @ggml_q5_1_unpack_codes16(%down_packed, %down_high, %half) : (vector<16xi8>, i32, index) -> (vector<16xi8>)
+          scf.yield %down_codes, %down_scale, %down_bias : vector<16xi8>, f32, f32
+        } else {
+          %c8 = index.constant 8 : index
+          %block = index.div %block32, %c8 : index
+          %group = index.rem %block32, %c8 : index
+          %k_codes, %k_scale, %k_minimum = scf.if %q5 -> (vector<16xi8>, f32, f32) {
+            %q5_codes, %q5_scale, %q5_minimum = func.call @ggml_q5_k_load_chunk16(%weight, %row_origin, %block, %group, %half) : (buffer, offset, index, index, index) -> (vector<16xi8>, f32, f32)
+            scf.yield %q5_codes, %q5_scale, %q5_minimum : vector<16xi8>, f32, f32
+          } else {
+            %q4_codes, %q4_scale, %q4_minimum = func.call @ggml_q4_k_load_chunk16(%weight, %row_origin, %block, %group, %half) : (buffer, offset, index, index, index) -> (vector<16xi8>, f32, f32)
+            scf.yield %q4_codes, %q4_scale, %q4_minimum : vector<16xi8>, f32, f32
+          }
+          %k_bias = scalar.negf %k_minimum : f32
+          scf.yield %k_codes, %k_scale, %k_bias : vector<16xi8>, f32, f32
+        }
+        scf.yield %affine_down_codes, %affine_down_scale, %affine_down_bias : vector<16xi8>, f32, f32
+      }
+      scf.yield %affine_codes, %affine_scale, %affine_bias : vector<16xi8>, f32, f32
     }
-    scf.yield %codes, %scale, %bias : vector<16xi8>, f32, f32
+    scf.yield %nl_codes, %nl_scale, %nl_bias : vector<16xi8>, f32, f32
   }
   %wide = vector.sitofp %codes : vector<16xi8> to vector<16xf32>
   %values = vector.fptrunc %wide : vector<16xf32> to vector<16xbf16>
@@ -66,7 +102,7 @@ func.def inline @expert_affine_coefficients(%down: i1, %q8: i1, %q5: i1, %weight
 
 func.decl @expert_block_gate(%q8: i1, %q5: i1, %input: buffer, %tasks: buffer, %weight: buffer, %up_weight: buffer, %output: buffer)
 
-func.decl @expert_down_stream(%q8: i1, %input: buffer, %tasks: buffer, %weight: buffer, %output: buffer)
+func.decl @expert_down_stream(%q8: i1, %q4nl: i1, %input: buffer, %tasks: buffer, %weight: buffer, %output: buffer)
 
 // Exchange half-wave register payloads to replicate both halves of a native
 // wave32 RHS fragment. The packed gate/up and down schedules share this map.
@@ -89,7 +125,7 @@ func.def public inline @expert_fragment_pair(%own: vector<8xi32>, %second_half: 
   func.return %first, %second : vector<8xi32>, vector<8xi32>
 }
 
-template.decl @flash_next.expert_tile(%routed: i1, %down: i1, %q8: i1, %q5: i1, %capacity: index, %tile_rows: index, %tile_columns: index, %wave_rows: index, %wave_columns: index, %pipeline_depth: index, %input: buffer, %row_metadata: buffer, %weight: buffer, %up_weight: buffer, %output: buffer)
+template.decl @flash_next.expert_tile(%routed: i1, %down: i1, %q8: i1, %q5: i1, %q4nl: i1, %q6k: i1, %capacity: index, %tile_rows: index, %tile_columns: index, %wave_rows: index, %wave_columns: index, %pipeline_depth: index, %input: buffer, %row_metadata: buffer, %weight: buffer, %up_weight: buffer, %output: buffer)
 
 // Routed contractions read immutable records naming an expert, a live count,
 // and original route IDs. Gate/up consumes token rows and publishes route rows;
@@ -110,7 +146,7 @@ template.decl @flash_next.expert_tile(%routed: i1, %down: i1, %q8: i1, %q5: i1, 
 // a result tile only after every wave retires its last operand read, then
 // cooperative 16-byte stores scatter live rows to their original route IDs.
 // The scale and row-sum mapping uses the gfx11 wave32 result layout.
-template.def<@flash_next.expert_tile> device @flash_next_expert_tiled(%routed: i1, %down: i1, %q8: i1, %q5: i1, %capacity: index, %tile_rows: index, %tile_columns: index, %wave_rows: index, %wave_columns: index, %pipeline_depth: index, %input_arg: buffer, %row_metadata_arg: buffer, %weight_arg: buffer, %up_weight: buffer, %output_arg: buffer) {
+template.def<@flash_next.expert_tile> device @flash_next_expert_tiled(%routed: i1, %down: i1, %q8: i1, %q5: i1, %q4nl: i1, %q6k: i1, %capacity: index, %tile_rows: index, %tile_columns: index, %wave_rows: index, %wave_columns: index, %pipeline_depth: index, %input_arg: buffer, %row_metadata_arg: buffer, %weight_arg: buffer, %up_weight: buffer, %output_arg: buffer) {
   %input, %row_metadata, %weight, %output = buffer.assume.noalias %input_arg, %row_metadata_arg, %weight_arg, %output_arg : buffer, buffer, buffer, buffer
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
@@ -198,8 +234,17 @@ template.def<@flash_next.expert_tile> device @flash_next_expert_tiled(%routed: i
   %q8_block_bytes = index.constant 34 : offset
   %q8_row_bytes = index.scale %blocks, %q8_block_bytes : index, offset -> offset
   %qk_row_bytes = scf.select %q5, %q5_row_bytes, %q4_row_bytes : offset
-  %affine_row_bytes = scf.select %down, %q51_row_bytes, %qk_row_bytes : offset
-  %row_bytes = scf.select %q8, %q8_row_bytes, %affine_row_bytes : offset
+  %q4nl_block_bytes = index.constant 18 : offset
+  %q4nl_row_bytes = index.scale %blocks, %q4nl_block_bytes : index, offset -> offset
+  %dense_row_bytes = scf.select %down, %q51_row_bytes, %qk_row_bytes : offset
+  %affine_row_bytes = scf.select %q4nl, %q4nl_row_bytes, %dense_row_bytes : offset
+  // Q6_K superblocks cover 256 values, so they number an eighth of the 32-value
+  // blocks the other row widths count.
+  %q6k_block_bytes = index.constant 210 : offset
+  %q6k_blocks = index.div %blocks, %c8 : index
+  %q6k_row_bytes = index.scale %q6k_blocks, %q6k_block_bytes : index, offset -> offset
+  %base_row_bytes = scf.select %q6k, %q6k_row_bytes, %affine_row_bytes : offset
+  %row_bytes = scf.select %q8, %q8_row_bytes, %base_row_bytes : offset
 
   %weight_offset = index.scale %tile_rows, %row_pitch_bytes : index, offset -> offset
   %weight_stage_bytes = index.scale %weight_columns, %row_pitch_bytes : index, offset -> offset
@@ -307,7 +352,7 @@ template.def<@flash_next.expert_tile> device @flash_next_expert_tiled(%routed: i
           %weight_origin = index.scale %weight_row, %row_bytes : index, offset -> offset
           %primary = index.cmp ult, %column, %tile_columns : index
           %selected_weight = scf.select %primary, %weight, %up_weight : buffer
-          %codes, %scale, %bias = func.call @expert_affine_coefficients(%down, %q8, %q5, %selected_weight, %weight_origin, %block, %half) : (i1, i1, i1, buffer, offset, index, index) -> (vector<16xbf16>, f32, f32)
+          %codes, %scale, %bias = func.call @expert_affine_coefficients(%down, %q8, %q5, %q4nl, %q6k, %selected_weight, %weight_origin, %block, %half) : (i1, i1, i1, i1, i1, buffer, offset, index, index) -> (vector<16xbf16>, f32, f32)
           scf.yield %codes, %scale, %bias : vector<16xbf16>, f32, f32
         } else {
           %zero_codes = vector.splatf 0.0 : vector<16xbf16>
@@ -463,11 +508,14 @@ func.def inline @expert_matrix_schedule(%contraction: index, %format: index, %ro
   %down = index.cmp eq, %contraction, %c1 : index
   %q8 = index.cmp eq, %format, %c0 : index
   %q5 = index.cmp eq, %format, %c3 : index
+  %q4nl = index.cmp eq, %format, %c4 : index
+  %c5 = index.constant 5 : index
+  %q6k = index.cmp eq, %format, %c5 : index
   %columns = scf.select %down, %c64, %c32 : index
   %wave_rows = scf.select %down, %c2, %c4 : index
   %wave_columns = scf.select %down, %c4, %c2 : index
   %routed = scalar.constant true : i1
-  template.apply<@flash_next.expert_tile>(%routed, %down, %q8, %q5, %capacity, %rows, %columns, %wave_rows, %wave_columns, %c2, %input, %tasks, %weight, %up_weight, %output) : (i1, i1, i1, i1, index, index, index, index, index, index, buffer, buffer, buffer, buffer, buffer)
+  template.apply<@flash_next.expert_tile>(%routed, %down, %q8, %q5, %q4nl, %q6k, %capacity, %rows, %columns, %wave_rows, %wave_columns, %c2, %input, %tasks, %weight, %up_weight, %output) : (i1, i1, i1, i1, i1, i1, index, index, index, index, index, index, buffer, buffer, buffer, buffer, buffer)
   func.return
 }
 
@@ -519,15 +567,26 @@ template.def<@flash_next.expert_schedule> device @expert_schedule_gate_q8_128(%c
   template.return
 }
 
+// IQ4_NL down over 128-route records. Every layer's ffn_down_exps is IQ4_NL in
+// the target file, so this is the branch the matrix path actually takes.
+template.def<@flash_next.expert_schedule> device @expert_schedule_down_iq4nl_128(%contraction: index, %format: index, %rows: index, %input: buffer, %tasks: buffer, %weight: buffer, %up_weight: buffer, %output: buffer) where [eq(%contraction, 1), eq(%format, 4), eq(%rows, 128)] {
+  %q8 = scalar.constant false : i1
+  %q4nl = scalar.constant true : i1
+  func.call @expert_down_stream(%q8, %q4nl, %input, %tasks, %weight, %output) : (i1, i1, buffer, buffer, buffer, buffer)
+  template.return
+}
+
 template.def<@flash_next.expert_schedule> device @expert_schedule_down_q51_128(%contraction: index, %format: index, %rows: index, %input: buffer, %tasks: buffer, %weight: buffer, %up_weight: buffer, %output: buffer) where [eq(%contraction, 1), eq(%format, 1), eq(%rows, 128)] {
   %q8 = scalar.constant false : i1
-  func.call @expert_down_stream(%q8, %input, %tasks, %weight, %output) : (i1, buffer, buffer, buffer, buffer)
+  %q4nl = scalar.constant false : i1
+  func.call @expert_down_stream(%q8, %q4nl, %input, %tasks, %weight, %output) : (i1, i1, buffer, buffer, buffer, buffer)
   template.return
 }
 
 template.def<@flash_next.expert_schedule> device @expert_schedule_down_q8_128(%contraction: index, %format: index, %rows: index, %input: buffer, %tasks: buffer, %weight: buffer, %up_weight: buffer, %output: buffer) where [eq(%contraction, 1), eq(%format, 0), eq(%rows, 128)] {
   %q8 = scalar.constant true : i1
-  func.call @expert_down_stream(%q8, %input, %tasks, %weight, %output) : (i1, buffer, buffer, buffer, buffer)
+  %q4nl = scalar.constant false : i1
+  func.call @expert_down_stream(%q8, %q4nl, %input, %tasks, %weight, %output) : (i1, i1, buffer, buffer, buffer, buffer)
   template.return
 }
 
@@ -572,6 +631,6 @@ kernel.def target(@flash_next_expert_matrix_wave32) @shared_matrix(%neural_enabl
   %wave_rows = index.constant 4 : index
   %wave_columns = index.constant 2 : index
   %depth = index.constant 2 : index
-  template.apply<@flash_next.expert_tile>(%false, %false, %true, %false, %capacity, %rows, %columns, %wave_rows, %wave_columns, %depth, %input, %span, %weight, %up_weight, %output) : (i1, i1, i1, i1, index, index, index, index, index, index, buffer, buffer, buffer, buffer, buffer)
+  template.apply<@flash_next.expert_tile>(%false, %false, %false, %false, %false, %true, %capacity, %rows, %columns, %wave_rows, %wave_columns, %depth, %input, %span, %weight, %up_weight, %output) : (i1, i1, i1, i1, i1, i1, index, index, index, index, index, index, buffer, buffer, buffer, buffer, buffer)
   kernel.return
 }
