@@ -25,6 +25,9 @@ on:
         description: Publish a passing candidate or stage and file an issue on failure
         default: true
         type: boolean
+      from_run:
+        description: Publish this finished qualify-only run of the same model (no new DevLab measurement; fleet/uplift_reuse.py requires its commit to be a merged PR head)
+        type: string
 
 permissions:
   contents: read
@@ -35,6 +38,7 @@ concurrency:
 
 jobs:
   plan:
+    if: inputs.from_run == ''
     runs-on: ubuntu-24.04
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
@@ -54,6 +58,8 @@ jobs:
         run: |
           bash -n .github/scripts/devlab_uplift.sh
           bash -n .github/scripts/devlab_perf.sh
+          # Only non-excluded Loom LLM packages are uplifted; a refusal stops here (no DevLab job, no issue).
+          python3 fleet/uplift_eligibility.py "$MODEL_REPO"
           python3 fleet/uplift_qualify.py plan --repo "$MODEL_REPO" --revision "$BASELINE_REVISION" \
             --candidate-sdk "$CANDIDATE_SDK" --generator-revision "$GITHUB_SHA" \
             --gufo-bundle-run "$GUFO_RUN" --candidate-programs "$CANDIDATE_PROGRAMS" --output plan
@@ -164,9 +170,68 @@ jobs:
           overwrite: true
           retention-days: 14
 
+  # Publish a finished qualify-only run (the reviewed fix was measured on its PR branch, then merged) instead of a
+  # second DevLab qualification: allowed when the measured commit is the merged PR's head (fleet/uplift_reuse.py).
+  # The card is that measured, reviewed package; changes main gained since then reach it at the next uplift.
+  reuse:
+    if: inputs.from_run != ''
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Require main and a successful devlab-uplift dispatch of this repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FROM_RUN: ${{ inputs.from_run }}
+        run: |
+          [ "$GITHUB_REF" = refs/heads/main ] || { echo "::error::publish a finished run from main only"; exit 1; }
+          [[ "$FROM_RUN" =~ ^[0-9]+$ ]] || { echo "::error::from_run must be a run id"; exit 1; }
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$FROM_RUN" \
+            --jq 'if .path == ".github/workflows/devlab-uplift.yml" and .event == "workflow_dispatch" and .status == "completed" and .conclusion == "success" then .head_sha else error("not a successful devlab-uplift dispatch") end' > from_sha.txt
+      - uses: actions/download-artifact@v4
+        with:
+          name: uplift-result
+          path: result
+          run-id: ${{ inputs.from_run }}
+          github-token: ${{ github.token }}
+      - name: Check that main publishes the measured package
+        env:
+          MODEL_REPO: ${{ inputs.repo }}
+          BASELINE_REVISION: ${{ inputs.baseline_revision }}
+          CANDIDATE_SDK: ${{ inputs.candidate_sdk }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python fleet/uplift_eligibility.py "$MODEL_REPO"
+          # the record's generator commit must be the commit that run executed
+          python - <<'PY'
+          import json, sys
+          record = json.load(open("result/qualification.json"))["generator_revision"]
+          run = open("from_sha.txt").read().strip()
+          sys.exit(0 if record == run else f"the record's generator commit {record} is not the commit run {run} executed")
+          PY
+          python fleet/uplift_reuse.py result --repo "$MODEL_REPO" --revision "$BASELINE_REVISION" --sdk "$CANDIDATE_SDK"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: uplift-result
+          path: result/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14
+
   publish:
-    needs: combine
-    if: always() && !cancelled() && inputs.publish && needs.combine.result == 'success'
+    needs: [combine, reuse]
+    if: >-
+      always() && !cancelled() && inputs.publish &&
+      (needs.combine.result == 'success' || needs.reuse.result == 'success')
     runs-on: ubuntu-24.04
     permissions:
       contents: read

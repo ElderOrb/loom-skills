@@ -29,6 +29,8 @@ def migrate(package):
     cfg = json.loads((package / "llm_config.json").read_text(encoding="utf-8"))
     if (cfg.get("draft") or {}).get("kind") not in ("assist", "dflash", "mtp"):
         return
+    if cfg.get("family"):   # a family generator's templates (starter/<family>/) are written for their SDK pin: no generated controller to patch
+        return
     root = package / "program"
     llm, control, service = (root / name for name in ("llm.loom", "control.loom", "service.loom"))
     with_utf8 = {"encoding": "utf-8"}
@@ -42,8 +44,11 @@ def migrate(package):
         return
     if verifier.count(EMITTED) != 1 or "@g_spec_accept(" not in verifier or "@plain_publish_epoch(" not in controller:
         raise ValueError("unknown speculative result or publication layout")
+    # A verifier may already write the count (a kit that took the verifier half of this change: Inkling-2-Mini t68);
+    # then only the publisher is migrated.
+    counted_verifier = verifier.count(EMITTED + COUNT) == 1 and verifier.count(COUNT) == 1
     declaration = re.search(r"^func\.decl @publish_epoch\([^\n]+\)$", roles, re.M)
-    if not declaration or "@publish_epoch_pc(" in controller + roles or COUNT in verifier:
+    if not declaration or "@publish_epoch_pc(" in controller + roles or (COUNT in verifier and not counted_verifier):
         raise ValueError("unexpected or partially migrated publisher")
     counted_decl = declaration[0].replace("@publish_epoch(", "@publish_epoch_pc(")[:-1] + ", %proposal_counts: buffer)"
     roles = roles.replace(declaration[0], declaration[0] + "\n" + counted_decl)
@@ -54,7 +59,8 @@ def migrate(package):
         counted = counted.replace("func.call @publish_epoch(", "func.call @publish_epoch_pc(")
         counted = counted.replace("%progress) : (", "%progress, %proposal_counts) : (").replace("buffer)\n  func.return", "buffer, buffer)\n  func.return")
         roles = roles.replace(role, counted)
-    llm.write_text(verifier.replace(EMITTED, EMITTED + COUNT), encoding="utf-8", newline="\n")
+    if not counted_verifier:
+        llm.write_text(verifier.replace(EMITTED, EMITTED + COUNT), encoding="utf-8", newline="\n")
     control.write_text(controller.rstrip() + "\n\n" + publisher + "\n", encoding="utf-8", newline="\n")
     service.write_text(roles, encoding="utf-8", newline="\n")
 

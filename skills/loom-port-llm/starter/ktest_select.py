@@ -20,6 +20,11 @@ RDNA4_ONLY = re.compile(r'^kernel\.def\b[^\n]*?target\(@rdna4\)[^\n]*?\s@([\w.]+
 RDNA3_ONLY = re.compile(r'^kernel\.def\b[^\n]*?target\(@rdna3\)[^\n]*?\s@([\w.]+)\(', re.M)
 
 
+# A case whose expected values hold for the gfx11 kernels only (its gfx12 `_rdna4` twin computes a different, equally valid plan,
+# e.g. another split count) carries this comment line and is skipped on gfx12.
+GFX11_CASE = "  // ktest: gfx11-only\n"
+
+
 def is_gfx12(arch):
     return bool(arch) and arch.startswith("gfx12")
 
@@ -31,7 +36,9 @@ def select(lib, cases, arch=None, rdna4=None):
     defined = set(EXPORT.findall(lib)) | set(SYMBOL.findall(lib))
     defined |= set(EXPORT.findall(cases)) | set(SYMBOL.findall(cases))   # test helper kernels
     gfx11_only = set(RDNA3_ONLY.findall(lib)) - {k[:-len(dual_target.SUFFIX)] for k in defined if k.endswith(dual_target.SUFFIX)}
-    gfx12_only = {k for k in RDNA4_ONLY.findall(lib) if k.endswith(dual_target.SUFFIX) and k[:-len(dual_target.SUFFIX)] not in defined}   # K_rdna4 with no K (f16o fusions)
+    # every target(@rdna4) kernel: K_rdna4 with no K (f16o fusions), and a K_rdna4 twin a case launches by name while its gfx11 K
+    # also exists (GEMM_M256_F16O: the gfx11 swiglu f16o beside its gfx12 twin) -- neither compiles for gfx11
+    gfx12_only = {k for k in RDNA4_ONLY.findall(lib) if k.endswith(dual_target.SUFFIX)}
     keep, skipped = [], []
     for b in re.split(r'(?m)^(?=check\.case )', cases):
         if not b.startswith("check.case"):
@@ -46,6 +53,8 @@ def select(lib, cases, arch=None, rdna4=None):
             skipped.append(f"SKIP {name}: kernel(s) not in this build: {', '.join(sorted(used - defined))}")
         elif not (gfx12 and rdna4) and used & gfx12_only:
             skipped.append(f"SKIP {name}: gfx12-only kernel(s): {', '.join(sorted(used & gfx12_only))}")
+        elif gfx12 and GFX11_CASE in b:
+            skipped.append(f"SKIP {name}: a gfx11-only expectation (the case is marked {GFX11_CASE.strip()})")
         elif gfx12 and used & gfx11_only:
             skipped.append(f"SKIP {name}: gfx11-only kernel(s) without a _rdna4 twin: {', '.join(sorted(used & gfx11_only))}")
         else:

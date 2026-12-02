@@ -489,6 +489,84 @@ CHOICE("prefill.ple.gemm", "bool", True, "PLE_GEMM", kits=["gemma4"], kernels=["
 CHOICE("prefill.gemm.min_tokens", "int", 64, "GEMM_MIN_TOKENS", kits=["lfm2moe"], kernels=["g_gemm_*"], rows=ROWS_PREFILL,
        doc="lfm2moe kit: epoch tokens from which the GEMM path is taken.")
 
+# ----- gemma4 E2B/E4B-class opt-in passes (reference/gemma4-example/e2b_opt.py, applied last by the kit's gen_llm.py) -----------
+# Every pass is off by default (the kit's programs are byte-identical when unset); the model node of unsloth-gemma-4-E2B-it-loom turns
+# the measured set on. experiment=True: an A/B switch that lost or is a tuning knob of a shipped one (stop reasons in the doc).
+_E2B = dict(kits=["gemma4"], from_pr="exp-e2b-opt")
+_E2BD = ROWS_DECODE + ROWS_STREAMS
+CHOICE("decode.quant_q8.fast", "bool", False, "QUANT_Q8_FAST", kernels=["g_quant_q8*"], rows=ROWS_ALL, **_E2B,
+       doc="Wave-coalesced g_quant_q8 (bit-exact) and dead g_quant_q8 launches pruned (70 PLE calls per step).")
+CHOICE("decode.fuse.post_add_dead_norm", "bool", False, "POST_ADD_DEAD_NORM", kernels=["g_post_add*"], rows=ROWS_ALL, **_E2B,
+       doc="Post-FFN g_post_add[_lv] without the RMSNorm whose %h the PLE block overwrites right after (35 dead norms per step).")
+CHOICE("decode.mv.f32_pack", "bool", False, "MV_F32_PACK", kernels=["g_mv_f32*"], rows=_E2BD, **_E2B,
+       doc="Coalesced full-wave f32 matvecs for K=256 (4 rows/wave) and K=1536 (1 row/wave): the PLE projections.")
+CHOICE("decode.mv.f32_pack_t", "bool", False, "MV_F32_PACK_T", kernels=["g_mv_f32*"], rows=_E2BD, **_E2B,
+       doc="With decode.mv.f32_pack: the multi-token _t4 f32 matvecs fully unrolled (all weight loads in flight; bit-exact). "
+           "Strix round 2a: kernels 18.5 -> 8.8 us / 13.2 -> 10.3 us, decode +2 %.")
+CHOICE("decode.mv.f32_pack_u1", "bool", False, "MV_F32_PACK_U1", kernels=["g_mv_f32*"], rows=_E2BD, **_E2B,
+       doc="With decode.mv.f32_pack: the single-token f32 matvecs fully unrolled (bit-exact).")
+CHOICE("prefill.prune_shared_gather", "bool", False, "PRUNE_SHARED_GATHER", kernels=["g_shared_gather*", "g_shared_scatter*"],
+       rows=ROWS_PREFILL, **_E2B,
+       doc="@llm_advance prefill: gather the <= 16 span-tail rows at kv_shared_from and run the KV-shared layers on them only "
+           "(prefill.prune_shared's effect with a gather/scatter; verify epochs stay complete).")
+CHOICE("decode.attn.gd512_mt", "bool", False, "GD512_MT", kernels=["gd512_attention_split*"], rows=["decode_32k"], **_E2B,
+       doc="Multi-token span sharing in gd512_attention_split from position GD512_MT_FROM (bit-exact, 2-4 tokens).")
+CHOICE("decode.attn.gd512_mt.from_pos", "int", 4096, "GD512_MT_FROM", kernels=["gd512_attention_split*"], rows=["decode_32k"],
+       experiment=True, **_E2B, doc="Position from which decode.attn.gd512_mt shares a span's K/V loads (tuning knob; 4096 measured).")
+CHOICE("decode.fuse.qkv", "bool", False, "QKV_FUSE", kernels=["g_mv3_*"], rows=_E2BD, **_E2B,
+       doc="Decode/verify: a layer's q, k and v int8 matvecs in one launch (g_mv3_*; -30 launches per step, bit-exact; Strix -0.14 ms/step).")
+CHOICE("decode.fuse.norm_q8", "bool", False, "NORM_Q8_FUSE", kernels=["g_post_add_norm*_q8"], rows=_E2BD, experiment=True, **_E2B,
+       doc="g_post_add_norm[_s] + the g_quant_q8 of its %h row in one kernel. Lost (round 2b run 46757859450: fused 8.9-9.4 us vs "
+           "5.3 unfused, +0.27 ms/step; serial epilogue): not shipped.")
+CHOICE("decode.fuse.ple_gate", "bool", False, "PLE_GATE_FUSE", kernels=["g_mv_f32*_pg"], rows=_E2BD, **_E2B,
+       doc="Decode/verify: PLE inp_gate f32 matvec + g_ple_gate in one kernel (*_pg; -35 launches per step, bit-exact).")
+CHOICE("draft.assist.norm_q8", "bool", False, "AS_NORM_FUSE", kernels=["g_as_norm*_q8"], rows=ROWS_DECODE, **_E2B,
+       doc="Gemma 4 assistant: g_as_norm chains + g_quant_q8 in one kernel (g_as_norm[2]_q8; -17 launches per proposal round).")
+CHOICE("decode.attn.gd_short", "bool", False, "GD_SHORT", kernels=["gd256_attention_split*", "gd512_attention_split*"], rows=_E2BD,
+       **_E2B,
+       doc="Short-context decode attention: each wave scores 4-8 keys for all 8 query heads, in-workgroup LDS merge (reordered sums). "
+           "With gd_short.fuse: d256 split+combine 17.8 -> 14.0 us (run 46757859450); shipped (gd_short2 tied it per verify step, run 46767541925).")
+CHOICE("decode.attn.gd_short.fuse", "bool", False, "GD_SHORT_FUSE", kernels=["gd256_attention_*", "gd_ctr_zero"], rows=_E2BD,
+       **_E2B, doc="With decode.attn.gd_short: the d256 combine in the last-arriving split workgroup (atomic counter).")
+CHOICE("decode.attn.gd_short.d256_max", "int", 2048, "GD_SHORT_D256_MAX", kernels=["gd256_attention_split*"], rows=_E2BD,
+       experiment=True, **_E2B, doc="Visible keys up to which decode.attn.gd_short takes the short d256 body.")
+CHOICE("decode.attn.gd_short.d512_max", "int", 512, "GD_SHORT_D512_MAX", kernels=["gd512_attention_split*"], rows=_E2BD,
+       experiment=True, **_E2B, doc="Visible keys up to which decode.attn.gd_short takes the short d512 body.")
+CHOICE("decode.attn.gd_short2", "bool", False, "GD_SHORT2", kernels=["gd256s2_attention_*", "gd256_attention_*"], rows=_E2BD, experiment=True, **_E2B,
+       doc="d256 sliding-layer decode attention: gd256s2_attention_split (one wave per 8-key split, <= 64 splits) + "
+           "gd256s2_attention_combine (all partial loads at once). Reordered sums. Ties decode.attn.gd_short+fuse per verify step "
+           "(10.14 vs 10.10 ms, run 46767541925): not shipped.")
+CHOICE("decode.attn.gd512_smax", "int", 64, "GD512_SMAX", kernels=["gd512_attention_*"], rows=["decode_32k"], experiment=True,
+       generator_defaults=(None, "64"), **_E2B,
+       doc="At most N split-K partials per token of the head_dim-512 decode attention (tuning knob; 64 shipped).")
+CHOICE("decode.attn.gd512_wmma", "bool", False, "GD512_WMMA", kernels=["gd512w_attention_split", "gd512_attention_*"],
+       rows=["decode_32k"], devices=["rdna3"], **_E2B,
+       doc="gfx11: WMMA flash-decode split of the head_dim-512 global layers from GD512_WMMA_FROM visible keys (K/V read once, "
+           "16x16x16 f16 WMMA for 8 heads x <= 4 tokens); gfx12 keeps the scalar kernels as `_rdna4` twins.")
+CHOICE("decode.attn.gd512_wmma.from_keys", "int", 4096, "GD512_WMMA_FROM", kernels=["gd512w_attention_split", "gd512_attention_*"],
+       rows=_E2BD, devices=["rdna3"], experiment=True, generator_defaults=(None, "4096"), **_E2B,
+       doc="Visible keys from which decode.attn.gd512_wmma is taken (round 2c: 1 = always, decode 164.4 vs 172.6: keep 4096).")
+CHOICE("decode.attn.gd512_wmma.bmin", "int", 2, "GD512_WMMA_BMIN", kernels=["gd512w_attention_split"], rows=["decode_32k"],
+       devices=["rdna3"], experiment=True, generator_defaults=(None, "2"), **_E2B,
+       doc="Minimum 16-key blocks per split of decode.attn.gd512_wmma (tuning knob).")
+CHOICE("decode.attn.gd512_pcomb", "bool", False, "GD512_PCOMB", kernels=["gd512_attention_combine*"], rows=_E2BD, **_E2B,
+       doc="gd512_attention_combine with all partial loads in flight (8 waves per token-head, wave sums in a fixed order through "
+           "LDS; reordered sums). With decode.attn.gd512_wmma only the gfx11 combine changes.")
+_E2BP = dict(rows=ROWS_PREFILL, **_E2B)
+CHOICE("prefill.attn.o16", "bool", False, "ATTN_O16", kernels=["g_attention_flash2*_o16*", "*_combine_listed_o16*", "g_unit_scales_lv"],
+       **_E2BP, doc="Prefill attention stores o as f16 + g_unit_scales_lv (no f32 o, no row-scale pass); exact only with RMS-normed V "
+                    "and no output gate (checked).")
+CHOICE("prefill.fuse.norm_s_rs", "bool", False, "NORM_S_RS", kernels=["g_post_add_norm_s*"], **_E2BP,
+       doc="Layer-end g_post_add_norm_s_lv writes the next layer's h16 + row scales (no f32 h, no row-scale pass; bit-exact).")
+CHOICE("prefill.fuse.post_add_rs", "bool", False, "POST_ADD_RS", kernels=["g_post_add_rs_lv"], **_E2BP,
+       doc="Post-FFN g_post_add_lv writes the PLE inp_gate GEMM's h16 + row scales (bit-exact).")
+CHOICE("prefill.fuse.ple_gate_rs", "bool", False, "PLE_GATE_RS", kernels=["g_ple_gate*"], **_E2BP,
+       doc="g_ple_gate_lv writes the PLE proj GEMM's o16 + row scales (no gated f32 pg, no row-scale pass; bit-exact).")
+CHOICE("prefill.attn.flash2_swa_split", "bool", False, "FLASH2_SWA_SPLIT", kits=["gemma4"], from_pr="exp-e2b-opt",
+       kernels=["*_attention_flash2*"], rows=ROWS_PREFILL,
+       doc="gemma4 kit, head_dim-256 sliding layers with flash512: the split-dims flash2s kernel (FLASH2_KT256 tiles, default 16) "
+           "instead of the generic kernel at FLASH2_KT=16.")
+
 # ======================================================================================================================
 # MoE (gen_moe.py, gen_llm.py; lfm2moe and flint-moe reference kits)
 # ======================================================================================================================
@@ -792,6 +870,17 @@ CHOICE("vision.attn.wmma", "bool", False, "VISION_ATTN_WMMA", **_VK,
        doc="Encoder attention on WMMA (attention_seg_wmma): granite4_vision tiles 3.1 -> 1.2 ms per layer; full-image layers of "
            "the other families (non-windowed).")
 
+_AS = dict(kernels=["g_as_head*"], rows=ROWS_DECODE, from_pr="exp-e2b-opt")
+CHOICE("draft.assist.head_argmax", "bool", False, "ASSIST_HEAD_ARGMAX", **_AS,
+       doc="Gemma 4 assistant (E=256, V % 128 == 0): fused chunked matvec + argmax head (g_as_head_mv_q8 + g_as_head_select): "
+           "V/128 (max, argmax) pairs per token instead of the V-wide f32 logits.")
+CHOICE("draft.assist.head_q4", "bool", False, "ASSIST_HEAD_Q4", experiment=True, **_AS,
+       doc="With draft.assist.head_argmax: proposals read a load-time Q4_0 copy of the Q8_0 assistant head (draft_weights.loom). "
+           "Round 2a: head 321 -> 175 us but acceptance 0.348 -> 0.315, decode tie: not shipped (Q5 is).")
+CHOICE("draft.assist.head_q5", "bool", False, "ASSIST_HEAD_Q5", **_AS,
+       doc="With draft.assist.head_argmax: proposals read a load-time Q5_0 copy of the Q8_0 assistant head (5.5 bit; the output "
+           "is unchanged, only which drafts are accepted). Round 2c: decode +5 % vs the Q8 head. Exclusive with draft.assist.head_q4.")
+
 # ======================================================================================================================
 # Not choices: everything else the generators and their tools read from the environment
 # ======================================================================================================================
@@ -817,6 +906,7 @@ NOT("checkpoint selection (the quantization is never a knob: plain Q4_K_M as on 
 NOT("credential of the Hugging Face range reads (inspect_safetensors.py), never part of a build", "HF_TOKEN")
 NOT("catalog build switch: hand-written catalog packages are exempt from resolution (build.py hands over before it)", "VISION")
 NOT("provenance of a snapshot build (the stamp records it), not a model choice", "LOOM_SKILLS_COMMIT")
+NOT("negative control of e2b_ktest.py (kernel tests that must fail), never part of a build", "E2B_KTEST_NEG")
 NOT("profiling ablation or debug switch, never part of a published build", "FLASH2_ABL", "DBG_NO_FLASH", "DBG_NO_GEMM")
 NOT("deepseek2 kernel benchmarks that omit computation or write debug data", "MLA_DEC_ABL", "MLA_XE_DBG", "MLA_XF_ABL", "MOE_CW_NODQ", "MOE_ROUTE_NOTOPK")
 

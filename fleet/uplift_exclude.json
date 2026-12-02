@@ -1,0 +1,8 @@
+{
+ "_comment": "loom-fun repos the SDK uplift never considers (owner decision). fleet/uplift_eligibility.py refuses them before planning, so no DevLab job runs and no uplift issue is filed. Remove an entry to bring the repo back.",
+ "repos": {
+  "thinkingmachines-TML-d24-varloop-research-loom": "Owner, Dec 1 2026: TML is not uplifted (research model; its tool-call renderer, vision and logits gates fail on SDK 0.3.0).",
+  "TML-d24-varloop-research-GGUF": "Owner, Dec 1 2026: TML is not uplifted.",
+  "Inkling-2-Mini-intuit-dspark-GGUF": "Owner, Dec 1 2026: a drafter GGUF repo, not uplifted."
+ }
+}

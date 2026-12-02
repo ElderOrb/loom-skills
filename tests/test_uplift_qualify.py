@@ -25,6 +25,10 @@ class QualificationTests(unittest.TestCase):
                 self.assertEqual(uplift.metric_row(old, new)["status"], status)
         self.assertEqual(uplift.metric_row(0.5, 0, acceptance=True)["status"], "regression")
         self.assertEqual(uplift.metric_row(0, 0, acceptance=True)["status"], "pass")
+        # No drafting on either SDK (Ornith-1.5-35B-A3B at 32k): 0.0 under 0.2.0's accounting, no proposals in 0.3.0.
+        self.assertEqual(uplift.metric_row(0.0, None, acceptance=True)["status"], "pass")
+        self.assertEqual(uplift.metric_row(0.4, None, acceptance=True)["status"], "missing")
+        self.assertEqual(uplift.metric_row(0.0, None)["status"], "missing")
         # The absolute floor: tiny acceptance values move by more than 10 % without meaning anything.
         self.assertEqual(uplift.metric_row(0.007, 0.005, acceptance=True)["status"], "pass")
         self.assertEqual(uplift.metric_row(0.45, 0.43, acceptance=True)["status"], "pass")
@@ -173,6 +177,43 @@ class QualificationTests(unittest.TestCase):
             self.assertEqual(uplift.package_sha256(other), digest)
             (other / "program/llm.loom").write_text("changed program\n", encoding="utf-8")
             self.assertNotEqual(uplift.package_sha256(other), digest)
+
+    def test_catalog_baseline_kernel_tests_are_the_candidates_own(self):
+        # a hand-written catalog baseline has no generated kernel tests: the regenerated candidate's result decides
+        for catalog, ktest, status in ((True, "PASS (76/76 passed; qwen4exp templates)", "pass"),
+                                       (True, "FAIL (75/76 passed; qwen4exp templates)", "regression"),
+                                       (False, "PASS (76/76 passed)", "missing")):
+            request = {"expected_gates": ["kernel_tests"], "historical_passing_gates": [], "expected_metrics": [],
+                       "expected_acceptance": [], "metric_sessions": 1, "streams4_sessions": 1, "baseline_catalog": catalog}
+            with tempfile.TemporaryDirectory() as folder:
+                out = Path(folder)
+                uplift.write(out / "summary.json", {"job": uplift.JOB, "runner": "devlab-test", "results": {
+                    "ktest:fun": "SKIP (catalog package: no generated kernel tests)", "ktest:staging": ktest}})
+                with patch.object(uplift, "read_metrics", side_effect=[({}, {}), ({}, {})]):
+                    _, gates, _ = uplift.compare(request, out)
+            self.assertEqual(gates["kernel_tests"]["status"], status, (catalog, ktest))
+
+    def test_asset_origin_tokenizer_must_match_the_lock(self):
+        # a catalog card (Qwen3.8-Flash-Next) locks its tokenizer as "@checkpoint/tokenizer.json", not a package-local file
+        fixture = ROOT / "skills/loom-benchmark/scripts/card/test/r9700/pkg"
+        model = uplift.load(fixture / "model.json")
+        revision = "a" * 40
+        install = {"hrx_loom": "0.3.0", "source": "pypi", "wheel_sha256": "a" * 64}
+        text = b"{}"
+        lock = {"scope": "assets", "origins": {}, "files": [
+            {"origin": "@checkpoint/tokenizer.json", "size": len(text), "sha256": __import__("hashlib").sha256(text).hexdigest()}]}
+        with tempfile.TemporaryDirectory() as folder:
+            local = Path(folder) / "candidate"
+            uplift.write(local / "model.json", model, sort_keys=False)
+            uplift.write(local / "llm_config.json", {"gguf": "/local/w.gguf", "generator": {"skills_commit": revision, "hrx_loom": install}})
+            (local / "program").mkdir()
+            (local / "program/llm.loom").write_text("IR\n", encoding="utf-8")
+            (local / "tokenizer.json").write_bytes(text)
+            uplift.stage_package(local, Path(folder) / "ok", model, lock, install, {"generator_revision": revision})
+            self.assertEqual(uplift.load(Path(folder) / "ok/model.json.lock"), lock)
+            (local / "tokenizer.json").write_bytes(b"{ }")
+            with self.assertRaisesRegex(ValueError, "differs from the locked asset"):
+                uplift.stage_package(local, Path(folder) / "bad", model, lock, install, {"generator_revision": revision})
 
     def test_failure_report_preserves_reviewed_staging_parent_without_candidate(self):
         request = {"baseline_repo": "loom-fun/Example", "staging_parent": "a" * 40}
@@ -518,6 +559,61 @@ class GpuCoverageTests(unittest.TestCase):
         self.assertNotIn("--decode-32k-tokens 512", script)
         # Seeded prefill prompts of different sizes must not share a prefix (doc(1000) is a prefix of doc(2000)).
         self.assertIn('f"[{nonce} {n} {i} ', text)
+
+class CarriedCandidateTests(unittest.TestCase):
+    """A package the kit of this commit cannot regenerate is uplifted with its own published programs."""
+
+    def document(self, carried, generator=None):
+        fixture = ROOT / "skills/loom-benchmark/scripts/card/test/r9700/pkg"
+        model, lock = (uplift.load(fixture / name) for name in ("model.json", "model.json.lock"))
+        cfg = {**uplift.load(fixture / "llm_config.json"), **({"generator": generator} if generator else {})}
+        request = {"device": "strix-halo", "baseline_repo": "loom-fun/unsloth-Qwen3-0.6B-loom",
+                   "baseline_revision": "c" * 40, "candidate_sdk_selector": "0.3.0"}
+        info = {"devices": {"strix-halo": {"gates": {"compare": {"status": "pass"}},
+                                           "performance": {"sessions": [{"metrics": {"decode": {"loom": 90}}}]}}}}
+        with patch.object(uplift, "carried", return_value="hand-written kit" if carried else None):
+            return request, uplift.job_document(request, model, cfg, info, lock)["jobs"][0]
+
+    def test_listed_package_carries_the_published_programs(self):
+        request, job = self.document(True)
+        self.assertEqual(request["candidate_source"], "carried")
+        self.assertTrue(job["carried"])
+        self.assertNotIn("kernel_tests", request["expected_gates"])
+        staging = {v["name"]: v for v in job["variants"]}["staging"]
+        self.assertTrue(staging["carry"])
+        self.assertEqual(staging["card"], f"{request['baseline_repo']}@{request['baseline_revision']}")
+        self.assertEqual(staging["sdk"], "0.3.0")
+        self.assertNotIn("build", staging)
+
+    def test_a_modified_kit_stamp_alone_is_still_rebuilt(self):
+        # unsloth-Qwen3.5-35B-A3B-loom says "modified": true but is built from this repo (fleet/manifest.json, CI)
+        request, job = self.document(False, {"skills_commit": "9df25ce9" + "0" * 32, "kit": {"example": None, "modified": True}})
+        self.assertNotIn("candidate_source", request)
+        self.assertNotIn("carried", job)
+        self.assertIn("kernel_tests", request["expected_gates"])
+        self.assertIn("build", {v["name"]: v for v in job["variants"]}["staging"])
+
+    def test_carried_list_names_only_packages_this_repo_cannot_build(self):
+        listed = set(uplift.load(ROOT / "fleet/carried.json")["models"])
+        self.assertEqual(listed, {"unsloth-Inkling-2-Mini-loom"})
+        built = set(uplift.load(ROOT / "fleet/manifest.json")["models"]) | {
+            e["repo"].split("/")[-1] for e in uplift.load(ROOT / ".github/nightly-models.json")["models"]}
+        self.assertFalse(listed & built)
+        self.assertIsNone(uplift.carried("unsloth-Qwen3.5-35B-A3B-loom"))
+        self.assertTrue(uplift.carried("unsloth-Inkling-2-Mini-loom"))
+
+    def test_measurement_stop_names_the_failing_step(self):
+        with tempfile.TemporaryDirectory() as folder:
+            log = Path(folder) / "measurement.log"
+            log.write_text("== build staging: env ; build.py --draft dflash\n--draft dflash needs the drafter GGUF\n"
+                           "FAIL: build staging\ndevlab_perf.sh: servers stopped\n")
+            self.assertEqual(uplift.measurement_stop(log),
+                             "DevLab measurement stopped: build staging. --draft dflash needs the drafter GGUF")
+            self.assertIn("stopped before", uplift.measurement_stop(Path(folder) / "absent.log"))
+            log.write_text("Traceback (most recent call last):\nAssertionError: preset chat-p1 needs another variant\n")
+            self.assertEqual(uplift.measurement_stop(log),
+                             "DevLab measurement stopped: AssertionError: preset chat-p1 needs another variant")
+
 
 if __name__ == "__main__":
     unittest.main()

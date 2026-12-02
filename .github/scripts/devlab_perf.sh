@@ -153,6 +153,7 @@ repo_ref=$(q "print(j.get('card') or e['card'])"); repo=${repo_ref%@*}; mem=$(q 
 kit=$(q "print((j['kit'] if 'kit' in j else e.get('kit')) or '-')"); tag=$(q "print(j.get('llamacpp') or e.get('llamacpp') or '-')"); variants=$(q "print(' '.join(v['name'] for v in j['variants']))")
 steps=$(q "print(' '.join(j['steps']))")
 uplift=$(q "print(int(j.get('uplift') is True))")
+carried=$(q "print(int(j.get('carried') is True))")   # an uplift of a package from a kit not in this repo (fleet/carried.json)
 vtag=$(q "print(j.get('llamacpp_vulkan') or e.get('llamacpp_vulkan') or '-')")
 vkv=$(q "print(j.get('vulkan_kv') or e.get('vulkan_kv') or 'auto')")
 lkv=$(q "print(j.get('llama_kv_rocm') or '')")   # ROCm llama.cpp KV pool tokens when 65536 does not fit the GPU (r9700_jobs.py sets it)
@@ -268,7 +269,17 @@ fetch_card() {   # fetch_card REF -> sets CARD_DIR, CARD_BASE, CARD_REV: the car
   # directory left by an earlier job on this runner is reused only when it holds that commit
   bs=https://huggingface.co/$r/resolve/$rv; CARD_BASE=$bs; CARD_REV=$rv
   if [ "$rv" = main ] || [ "$(cat "$CARD_DIR/.fetched" 2>/dev/null)" != "$rv" ]; then
-    step "fetch $r"; rm -rf "$CARD_DIR"
+    step "fetch $r"; rm -rf "$CARD_DIR" "$WORK/fetch-cache" "$WORK/hf-home"   # a fetch-cache left by a job that stopped mid-fetch
+    # Card directories of earlier jobs stay on the runner for reuse; a big card (Flash-Next: 104 GB, fetched into a cache then
+    # copied = twice that while it installs) fails with ENOSPC behind them. Evict other cards, least recently fetched first,
+    # until FETCH_FREE_GB (default 240) are free.
+    need=$(( ${FETCH_FREE_GB:-240} * 1024 * 1024 ))
+    for old in $(ls -dtr "$WORK"/_card/*/ 2>/dev/null); do
+      [ "$(df -Pk "$WORK" | awk 'NR == 2 {print $4}')" -ge "$need" ] && break
+      case " ${CARDS_THIS_JOB:-} $CARD_DIR " in *" ${old%/} "*) continue;; esac   # never a card this job uses
+      { echo "evict ${old%/} (free $(df -Ph "$WORK" | awk 'NR == 2 {print $4}'))"; rm -rf "${old%/}"; }
+    done
+    df -Ph "$WORK" | awk 'NR == 2 {print "free before fetch: " $4}'
     # a card with several presets (the R9700's `<first>-r9700`) needs one named: install the first (the default), then add the others' blocks
     # to the installed model.json (same variant and programs, so they only name other execution settings): both can then be served
     curl -fsSL --retry 3 "$bs/model.json" -o "$out/model_card.json" || { echo "FAIL: no model.json in $r"; exit 1; }
@@ -290,6 +301,7 @@ EOF
     curl -fsSL --retry 3 "$bs/llm_config.json" -o "$CARD_DIR/llm_config.json" || exit 1
     rm -rf "$WORK/fetch-cache" "$WORK/hf-home"; echo "$rv" > "$CARD_DIR/.fetched"
   fi
+  CARDS_THIS_JOB="${CARDS_THIS_JOB:-} $CARD_DIR"
 }
 fetch_card "$repo_ref"; card=$CARD_DIR; base=$CARD_BASE
 echo "$repo@$CARD_REV" > "$out/card_revision.txt"   # the commit of the job's card this job fetched (a pinned REV resolved to the full sha)
@@ -453,6 +465,14 @@ for k in ("draft", "drafter", "assistant"):
         c[k]["gguf"] = par(c[k]["gguf"])
 json.dump(c, open(os.path.join(pkg, "llm_config.json"), "w"), indent=1)
 EOF
+    # "carry": true (an SDK uplift of a package the kit cannot regenerate, fleet/uplift_qualify.py): the published programs on the
+    # variant's SDK, with that SDK version's mechanical program migration (skills/loom-migrate/versions)
+    if [ "$(qv "$v" "print(v.get('carry') is True)")" = True ]; then
+      csdk=$(qv "$v" "print(v.get('sdk', ''))")
+      [ "$csdk" = "0.3.0" ] || { echo "FAIL: carried variant $v: no program migration to SDK '$csdk' (only 0.3.0: sdk030_proposal_counts.py)"; exit 1; }
+      rm -rf "$pkg/program" && cp -rL "$vcard/program" "$pkg/program" || exit 1   # its own files: the card's stay as published (the baseline serves them)
+      "$T" "$here/skills/loom-migrate/scripts/sdk030_proposal_counts.py" "$pkg" || { echo "FAIL: SDK 0.3.0 program migration of $v"; exit 1; }
+    fi
   fi
   # "program_fixes": true (a card variant): the kit's fixes of published programs it cannot regenerate (starter/vt_pages.py)
   if [ "$(qv "$v" "print(bool(v.get('program_fixes')) and 'build' not in v)")" = True ]; then
@@ -963,7 +983,20 @@ print('gufo', k, [x.get(k) for x in r if x.get(k)], 'median', round(st.median(v)
         > "$out/determinism_${p1}_c$p2.log" 2>&1
       tail -3 "$out/determinism_${p1}_c$p2.log"; res[$s]=$(tail -1 "$out/determinism_${p1}_c$p2.log" | cut -c1-120);;
     ktest)
+      fam=$("$T" -c "import json, sys; print((json.load(open(sys.argv[1])).get('family') or {}).get('name') or '')" "$D/$p1/pkg/llm_config.json" 2>/dev/null)
+      if [ -n "$fam" ]; then   # a family generator's templates: their library's loom_test targets (kernel_tests.py), on the GPU
+        for f in "$LOOM_SERVE_STATE"/*.pid; do [ -f "$f" ] && "$SV/stop.sh" "$(basename "$f" .pid)" >/dev/null 2>&1; done
+        step "kernel tests $p1 ($fam templates)"; kt=$D/$p1/ktest; rm -rf "$kt"; mkdir -p "$kt"
+        tar xzf "${KIT[$p1]:-$SK/loom-port-llm/starter}/$fam/kernel_tests.tar.gz" -C "$kt" || { res[$s]=ERROR; continue; }
+        sdk_root "$p1" || { res[$s]=ERROR; continue; }   # the SDK the variant is served with (its templates' ABI)
+        "$T" "$B/kernel_tests.py" "$kt" "$(cd "$kt" && ls -d model/*/*/test | head -1)" --loom-test "$SDKR/.venv/bin/loom-test" --loom-link "$SDKR/.venv/bin/loom-link" \
+          --device amdgpu -o "$out/ktest_$p1.json" > "$out/ktest_$p1.log" 2>&1; rc=$?
+        tail -5 "$out/ktest_$p1.log" | cut -c1-240
+        tot=$(grep -oE "^[0-9]+/[0-9]+ passed" "$out/ktest_$p1.log" | tail -1)   # the PASS/FAIL prefix is what uplift_qualify.py read_gates reads
+        res[$s]="$([ $rc = 0 ] && [ -n "$tot" ] && [ "${tot%%/*}" = "$(echo "${tot#*/}" | cut -d' ' -f1)" ] && echo PASS || echo FAIL) ($tot; $fam templates)"; continue
+      fi
       grep -q '"catalog"' "$card/llm_config.json" && { res[$s]="SKIP (catalog package: no generated kernel tests)"; continue; }
+      [ "$carried" = 1 ] && { res[$s]="SKIP (a package from a kit not in this repo, fleet/carried.json: no generated kernel tests)"; continue; }
       serve_alone "$p1" >/dev/null 2>&1; for f in "$LOOM_SERVE_STATE"/*.pid; do [ -f "$f" ] && "$SV/stop.sh" "$(basename "$f" .pid)" >/dev/null 2>&1; done
       step "kernel tests $p1"; kt=$D/$p1/ktest; rm -rf "$kt"
       kenv=$(qv "$p1" "print(' '.join(f'{k}={x}' for k, x in (v.get('build') or {}).items()))")   # the variant's build env (e.g. GEMM_F16O) shapes the test cases too
@@ -983,6 +1016,7 @@ print('gufo', k, [x.get(k) for x in r if x.get(k)], 'median', round(st.median(v)
       ( cd "${KIT[$p1]}" && env $renv $kenv LLM_DRAFT="$("$T" -c "import json, sys; print(json.dumps(json.load(open(sys.argv[1])).get('draft')))" "$D/$p1/pkg/llm_config.json")" \
           "$T" make_kernel_tests.py "$kcfg" "$kt" ) > "$out/ktest_make_$p1.log" 2>&1 || { tail "$out/ktest_make_$p1.log"; res[$s]=ERROR; continue; }
       "${KIT[$p1]}/run_kernel_tests.sh" "$kpkg" "$kt" > "$out/ktest_$p1.log" 2>&1; rc=$?
+      mkdir -p "$out/ktest_err_$p1"; cp "$kt"/err*.txt "$out/ktest_err_$p1/" 2>/dev/null; [ -d "$kt/each" ] && cp "$kt"/each/*.err "$out/ktest_err_$p1/" 2>/dev/null   # loom-test diagnostics (a device fault's per-case runs)
       grep -v "^PASS" "$out/ktest_$p1.log" | tail -15
       tot=$(grep -oE "^[0-9]+/[0-9]+ passed" "$out/ktest_$p1.log" | tail -1)
       res[$s]="$([ $rc = 0 ] && [ -n "$tot" ] && [ "${tot%%/*}" = "$(echo "${tot#*/}" | cut -d' ' -f1)" ] && echo PASS || echo FAIL) ($tot; $(grep -c '^SKIP' "$out/ktest_$p1.log") skipped)";;
@@ -1097,6 +1131,11 @@ PY
         LLAMACPP_DIR=${LLAMACPP_DIR:-$("$B/fetch_llamacpp.sh" "$WORK/llamacpp" "$tag" | tail -1)}; export LLAMACPP_DIR LLAMA_CACHE_BUILD=$tag
       fi
       export LOOM_KIT=${KIT[$p1]}
+      if [ "$carried" = 1 ]; then   # carried (fleet/carried.json): no kit models the package's chat program; its renderers/<call_format> does
+        cf=$("$T" -c "import json,sys; print((json.load(open(sys.argv[1])).get('chat') or {}).get('call_format') or '-')" "$D/$p1/pkg/llm_config.json")
+        [ -f "$B/renderers/$cf/chat_probe.py" ] || { res[$s]="ERROR: carried package with call_format '$cf' has no renderers/$cf"; echo "RESULT $job $s: ${res[$s]}"; continue; }
+        export LOOM_KIT=$B/renderers/$cf
+      fi
       # The reference outputs are invariant inputs: they are restored before gates.sh runs, so a run whose requests are all cached never loads the
       # reference engine (vLLM was 72 % of a typical job). The committed store .github/devlab/reference_cache/<org>__<repo>__<ENGINE>.tgz
       # (skills/loom-benchmark/scripts/reference_cache.py), automatically: ENGINE = vllm-<VERSION> for a safetensors package (its checkpoint's repo),
@@ -1119,8 +1158,17 @@ PY
         tar -xzf "$here/$rcache" -C "$D/$p1/bench" && echo "reference cache restored from $rcache"
       fi
       nref0=$("$T" "$B/reference_cache.py" count "$D/$p1/bench" 2>/dev/null || echo 0)
+      # A package whose own GGUF llama.cpp cannot load (reference_models.json, keyed by its checkpoint): the reference loads the
+      # publisher's mainline-layout file of the same tensors, sha256-pinned and fetched once per runner, and its answers are keyed by that file.
+      rgguf=$gguf; rref=
+      if [ -z "$safetensors" ]; then
+        rref=$("$T" "$B/reference_model.py" "$D/$p1/pkg" --cache "$WORK/reference-gguf" --tag "$tag" 2> "$out/reference_model_$p1.log") \
+          || { tail -2 "$out/reference_model_$p1.log"; res[$s]="ERROR: reference GGUF ($(tail -1 "$out/reference_model_$p1.log" | cut -c1-200))"; echo "RESULT $job $s: ${res[$s]}"; continue; }
+        [ -n "$rref" ] && { rgguf=$rref; cat "$out/reference_model_$p1.log"; }
+      fi
       step "gates $p1 LEVEL=$p2"
-      ( unset LLAMA_SPEC; FORCE=1 LEVEL=$p2 "$B/gates.sh" "$D/$p1/pkg" "$url" "$gguf" "$D/$p1/bench" "$LLAMA_PORT" ) > "$out/gates_$p1.out" 2>&1; rc=$?
+      ( unset LLAMA_SPEC; [ -n "$rref" ] && export REFERENCE_GGUF=$rref
+        FORCE=1 LEVEL=$p2 "$B/gates.sh" "$D/$p1/pkg" "$url" "$rgguf" "$D/$p1/bench" "$LLAMA_PORT" ) > "$out/gates_$p1.out" 2>&1; rc=$?
       mkdir -p "$out/gates_$p1"; cp "$D/$p1"/bench/gates.json "$D/$p1"/bench/gates_*.log "$out/gates_$p1/" 2>/dev/null
       if [ -n "$safetensors" ]; then   # the card's reference statement, install/load/memory logs of the vLLM reference
         cp "$D/$p1"/bench/reference.json "$D/vllm-state"/vllm-*.{log,mem,json} "$out/gates_$p1/" 2>/dev/null
