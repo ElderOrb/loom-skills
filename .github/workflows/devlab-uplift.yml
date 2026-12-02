@@ -23,7 +23,7 @@ on:
         default: true
         type: boolean
       from_run:
-        description: Publish this finished qualify-only run of the same model (no new DevLab measurement; fleet/uplift_reuse.py checks main builds the measured package)
+        description: Publish this finished qualify-only run of the same model (no new DevLab measurement; fleet/uplift_reuse.py requires its commit to be a merged PR head)
         type: string
 
 permissions:
@@ -202,8 +202,8 @@ jobs:
           MODEL_REPO: ${{ inputs.repo }}
           BASELINE_REVISION: ${{ inputs.baseline_revision }}
           CANDIDATE_SDK: ${{ inputs.candidate_sdk }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          python -m pip install --quiet gguf numpy jinja2 pyyaml tokenizers
           python fleet/uplift_eligibility.py "$MODEL_REPO"
           # the record's generator commit must be the commit that run executed
           python - <<'PY'
@@ -212,7 +212,7 @@ jobs:
           run = open("from_sha.txt").read().strip()
           sys.exit(0 if record == run else f"the record's generator commit {record} is not the commit run {run} executed")
           PY
-          python fleet/uplift_reuse.py result --repo "$MODEL_REPO" --revision "$BASELINE_REVISION" --sdk "$CANDIDATE_SDK" --main origin/main
+          python fleet/uplift_reuse.py result --repo "$MODEL_REPO" --revision "$BASELINE_REVISION" --sdk "$CANDIDATE_SDK"
       - uses: actions/upload-artifact@v4
         with:
           name: uplift-result
