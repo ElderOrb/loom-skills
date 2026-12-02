@@ -114,7 +114,7 @@ done
 family=$("$T" -I "$K/qwen4exp/gen_qwen4exp.py" arch "$gguf" 2>/dev/null)
 if [ -n "$family" ] && [ "${DRY_RUN:-0}" != 1 ]; then
   kinds=""; case "${SPEC:-on}" in off|OFF|Off|0|no|NO|No|false|FALSE|False|none|NONE|None) ;; *) kinds=draft;; esac; [ "${VISION:-1}" = 0 ] || kinds="$kinds vision"
-  for xf in $([ -n "$kinds" ] && "$T" -I "$K/qwen4exp/gen_qwen4exp.py" sidecars "$repo" $kinds); do
+  for xf in $([ -n "$kinds" ] && "$T" -I "$K/qwen4exp/gen_qwen4exp.py" sidecars "$repo" ${crev:+--revision "$crev"} $kinds); do
     px=${cached%"$file"}$xf
     if [ ! -f "$px" ]; then
       "$hf" download "$repo" "$xf" ${crev:+--revision "$crev"} >> download.log 2>&1

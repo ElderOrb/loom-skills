@@ -184,6 +184,8 @@ def meta_for(cfg, gguf_dir):
         return found[0] if len(found) == 1 else None
     mtp = (cfg.get("mtp") or {}).get("gguf") or sibling("mtp-*.gguf")
     mtp = mtp if mtp and os.path.exists(mtp) else (os.path.join(gguf_dir, os.path.basename(mtp)) if mtp else None)
+    if mtp and not os.path.exists(mtp):   # the config names the other form of the head (shared / full): use the one port.sh linked
+        mtp = sibling("mtp-*.gguf") or mtp
     vis = cfg.get("vision") or {}
     mmproj = vis.get("mmproj") or sibling("mmproj-*.gguf")
     mmproj = mmproj if mmproj and os.path.exists(mmproj) else (os.path.join(gguf_dir, os.path.basename(mmproj)) if mmproj else None)
@@ -233,9 +235,14 @@ def build(a, cfg, tokenizer):
     catalog.build(a, cfg, TEMPLATE, tokenizer, cat=meta, port_files=files, key=None, post=post)
 
 
-# The sidecar weight files the templates use, at the GGUF repo's root: the Q8_0 MTP head (variant *-mtp) and the BF16
-# projector (variant *-vision). port.sh fetches them next to the GGUF (SPEC=off / VISION=0 leave them out).
-SIDECARS = {"draft": r"mtp-[^/]*Q8_0\.gguf", "vision": r"mmproj-BF16\.gguf"}
+# The sidecar weight files the templates use: the Q8_0 MTP head (variant *-mtp) and the BF16 projector (variant *-vision).
+# port.sh fetches them next to the GGUF (SPEC=off / VISION=0 leave them out). The MTP head comes in two forms with the same
+# blk.48 tensors: MTP/mtp-*-shared-Q8_0.gguf (nextn_shared_target_tensors: no token_embd/output copies; its nextn
+# compress ratio is written as 0, the converters' placeholder for the same ratio-4 indexer) and the full mtp-*-Q8_0.gguf
+# (repeats the target's token_embd/output). The templates read token_embd/output from the target either way, so the
+# shared file is preferred (1.35 GB less to fetch); the full file is used when a repo has only that.
+SIDECARS = {"draft": r"(MTP/)?mtp-[^/]*Q8_0\.gguf", "vision": r"mmproj-BF16\.gguf"}
+PREFER = {"draft": lambda n: ("-shared-" not in n, n)}
 
 
 def main(argv):
@@ -247,15 +254,18 @@ def main(argv):
         print(ARCH if f is not None and f.contents() == ARCH else "")
     elif len(argv) >= 2 and argv[0] == "sidecars":
         import urllib.request
-        tree = json.load(urllib.request.urlopen(f"https://huggingface.co/api/models/{argv[1]}/tree/main", timeout=60))
+        kinds, rev = argv[2:], "main"
+        if kinds[:1] == ["--revision"]:
+            rev, kinds = kinds[1], kinds[2:]
+        tree = json.load(urllib.request.urlopen(f"https://huggingface.co/api/models/{argv[1]}/tree/{rev}?recursive=true", timeout=60))
         names = [f["path"] for f in tree if f.get("type") == "file"]
-        for kind in argv[2:] or list(SIDECARS):
-            hit = sorted(n for n in names if re.fullmatch(SIDECARS[kind], n))
+        for kind in kinds or list(SIDECARS):
+            hit = sorted((n for n in names if re.fullmatch(SIDECARS[kind], n)), key=PREFER.get(kind, lambda n: n))
             print(*hit[:1])
     elif len(argv) == 2 and argv[0] == "pin":
         json.dump({"sdk": SDK}, open(argv[1], "w"), indent=1)
     else:
-        sys.exit("usage: gen_qwen4exp.py arch GGUF | sidecars REPO [draft] [vision] | pin OUT.json")
+        sys.exit("usage: gen_qwen4exp.py arch GGUF | sidecars REPO [--revision REV] [draft] [vision] | pin OUT.json")
 
 
 if __name__ == "__main__":

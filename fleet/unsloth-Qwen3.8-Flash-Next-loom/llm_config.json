@@ -133,7 +133,7 @@
   "shared_gate": true
  },
  "mtp": {
-  "gguf": "mtp-Qwen3.8-Flash-Next-Q8_0.gguf",
+  "gguf": "mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf",
   "layers": []
  },
  "vision": {

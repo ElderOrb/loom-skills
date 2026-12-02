@@ -33,6 +33,7 @@ def info():
                                                               "sha256": "2a5f" + "0" * 60, "label": "Gufo (UD-Q4_K_XL)"},
                                                     "differs": ["drafting: DFlash2, not MTP"]},
                                        "session": {"source": "local-q38-123w-2", "date": "2026-11-20",
+                                                   "runs": {"decode_prefill": 3, "streams4": 0},
                                                    "metrics": {"prefill_8k": {"baseline": 900.0}}}}}}}}}
 
 
@@ -43,24 +44,65 @@ class LocalPowerCard(unittest.TestCase):
         self.assertTrue(card_lib.perf_source_ok({"kind": "local", "power_mode": "123w"}))
         self.assertFalse(card_lib.perf_source_ok(None))
 
+    def test_validation_rejects_mixed_local_and_devlab_timing(self):
+        local = info()
+        card = card_lib.load_info(CARD / "test/flint/expected/info.json")
+        perf = local["devices"]["strix-halo"]["performance"]
+        card["devices"]["strix-halo"]["performance"] = perf
+        devlab_id = next(sid for sid, src in card["sources"].items() if src["kind"] == "devlab")
+        card["sources"].update(local["sources"])
+        session = perf["sessions"][0]
+        metric = session["metrics"]["prefill_8k"]
+        gufo = perf["baselines"]["gufo"]["session"]
+        self.assertEqual(card_lib.validate(card), [])
+
+        session["source"] = devlab_id
+        metric["baseline_from"] = {"date": "2026-11-20", "source": "local-q38-123w"}
+        del perf["baselines"]["gufo"]
+        self.assertTrue(any("cannot mix" in error for error in card_lib.validate(card)))
+
+        del metric["baseline_from"]
+        self.assertEqual(card_lib.validate(card), [])
+
+        perf["baselines"]["vulkan"] = {"baseline": perf["baseline"], "session": gufo}
+        self.assertTrue(any("cannot mix" in error for error in card_lib.validate(card)))
+
+        session["source"] = "local-q38-123w"
+        card["sources"][gufo["source"]]["run"] = "other-123w-job"
+        self.assertTrue(any("baselines.vulkan.session.source: cannot mix" in error for error in card_lib.validate(card)))
+
+    def test_runless_local_source_is_one_job(self):
+        card = card_lib.load_info(CARD / "test/flint/expected/info.json")
+        local = info()
+        perf = local["devices"]["strix-halo"]["performance"]
+        card["devices"]["strix-halo"]["performance"] = perf
+        card["sources"].update(local["sources"])
+        for sid in ("local-q38-123w", "local-q38-123w-2"):
+            card["sources"][sid]["run"] = None
+        perf["sessions"][0]["source"] = "local-q38-123w-2"
+        perf["baselines"]["gufo"]["session"]["source"] = "local-q38-123w-2"
+        self.assertEqual(card_lib.validate(card), [])
+        perf["baselines"]["gufo"]["session"]["source"] = "local-q38-123w"
+        self.assertTrue(any("cannot mix" in error for error in card_lib.validate(card)))
+
     def test_render(self):
         lines = []
         feats = {"context": {"value": {"native": 262144}}, "speculative_decoding": {"status": "no"}}
         render_card.perf_section(lines, info(), {"kind": "chat", "drafter": None, "spec": None}, feats, None, "strix-halo", "a" * 64, 262144)
         text = "\n".join(lines)
-        self.assertIn("| Gufo (UD-Q4_K_XL) |", text)
-        self.assertIn("| 900.0 |", text)
-        self.assertIn("+120 %", text)   # 660 / 300: the margin is against llama.cpp, never Gufo's own model
+        self.assertIn("| metric | Loom | margin vs best llama.cpp | Loom % of roofline | margin vs Gufo (UD-Q4_K_XL) |", text)
+        self.assertIn("| prefill tok/s, 8k document | 660.0 | +120 % | — | -27 % |", text)
+        self.assertNotIn("| 900.0 |", text)
+        self.assertIn("[info.json](info.json)", text)
         self.assertIn("a local machine (not an AMD DevLab Dispatch runner), in its 123 W power mode", text)
         self.assertIn("Loom 123 W / 2.55 GHz", text)
         self.assertIn("Gufo 122 W / 2.50 GHz", text)
         self.assertIn("same machine, power mode and job", text)
         self.assertIn("running its OWN model file `unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-UD-Q4_K_XL.gguf`", text)
-        self.assertIn("not in the margin or the win / tie / loss counts", text)
         self.assertIn("drafting: DFlash2, not MTP", text)
         self.assertEqual(render_card.local_power_gpus(info(), ["strix-halo"]), ["strix-halo"])
 
-    def test_render_same_gguf(self):   # Gufo on the card's own file: said so, and still outside the margin (its drafting differs)
+    def test_render_same_gguf(self):
         lines = []
         feats = {"context": {"value": {"native": 262144}}, "speculative_decoding": {"status": "no"}}
         facts = {"kind": "chat", "drafter": None, "spec": None, "checkpoint": {"sha256": "2a5f" + "0" * 60}}
@@ -68,8 +110,7 @@ class LocalPowerCard(unittest.TestCase):
         text = "\n".join(lines)
         self.assertIn("running this card's GGUF, the same file `unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-UD-Q4_K_XL.gguf`", text)
         self.assertNotIn("OWN model file", text)
-        self.assertIn("not in the margin or the win / tie / loss counts", text)
-        self.assertIn("+120 %", text)
+        self.assertIn("| prefill tok/s, 8k document | 660.0 | +120 % | — | -27 % |", text)
 
     def test_perf_local_requires_power(self):
         with tempfile.TemporaryDirectory() as t:

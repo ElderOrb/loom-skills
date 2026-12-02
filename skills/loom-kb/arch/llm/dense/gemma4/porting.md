@@ -69,3 +69,18 @@ context support. Device-specific settings and four model/device qualification re
 must come from the exact QAT weights before final publication. Cold host/device peaks,
 completed full-limit requests and structured over-limit rejection are required; keep
 sampled memory counters separate and distinguish served context from native context.
+
+## Per-layer embeddings streamed from the checkpoint (choice memory.ple_stream, E-models)
+
+The E-models' `per_layer_token_embd` table is 40-50 % of the GGUF (E2B 1.50 GiB Q5_K, E4B 1.80 GiB Q5_K, Bolt-E4B 2.79 GiB Q8_0) but
+each token reads one row (6160 / 7392 / 11424 B). The family rule (`has: ple`) turns on `starter/ple_stream.py`: the table is never bound;
+each epoch a request stage writes one 64-byte HAL file record per token slot into a cached-host root, the controller reads the rows with
+`parameters.file` + `experimental.hal.file` read_indirect into a residual staging region and joins before the target stage (hrx-loom
+0.3.0; the controller moves to the explicit `ptr<@HalBuffer>` ownership contract, the text service stays at ABI 1). The control-state
+header grows from 2048 to 2688 bytes for the transform's own fields: the generated header's layout differs by drafter (gated verify,
+DFlash), so fixed slots inside it collided. Measured (PR #1785, Strix, base vs streamed rebuild on one runner): E4B GTT -1.93 GB,
+decode -2.0 %, decode_32k -2.8 %, prefill about -1 %. The remaining cost is the read joined before the whole target stage; overlapping it
+with the embedding and layer 0 (as Flash-Next does) is the next lever. E2B opts out in its model scope: it is fast enough that the serial read shows (uplift
+qualification 46912115386: R9700 prefill_1k/2k -14/-17 %, the rows cross PCIe; Strix decode_32k -3.7 %, streams4 -5.6 %); it comes
+back once the read overlaps. The transform runs only on drafted builds (it patches the drafted controller); a drafter-less build keeps
+the table resident.
