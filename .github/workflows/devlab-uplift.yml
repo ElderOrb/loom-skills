@@ -166,8 +166,9 @@ jobs:
           overwrite: true
           retention-days: 14
 
-  # Publish a finished qualify-only run (the reviewed fix was measured on its branch, then merged): no second
-  # DevLab qualification when main builds the very package that run measured.
+  # Publish a finished qualify-only run (the reviewed fix was measured on its PR branch, then merged) instead of a
+  # second DevLab qualification: allowed when the measured commit is the merged PR's head (fleet/uplift_reuse.py).
+  # The card is that measured, reviewed package; changes main gained since then reach it at the next uplift.
   reuse:
     if: inputs.from_run != ''
     runs-on: ubuntu-24.04
