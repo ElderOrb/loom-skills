@@ -141,6 +141,8 @@ def dump(source, blobs=BLOBS):
         tensors.append([name, dims, tt, off])
     end = r.pos
     data_start = -(-end // alignment) * alignment
+    if not tensors and size is not None:   # a metadata-only split part may end without the alignment padding
+        data_start = min(data_start, size)
     r.take(data_start - end)
     header_sha = hashlib.sha256(r.buf[:end]).hexdigest()
     data = {}

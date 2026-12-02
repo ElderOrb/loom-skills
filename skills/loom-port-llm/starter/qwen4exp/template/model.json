@@ -21,7 +21,7 @@
   "quantized": {
    "kind": "hf",
    "repository": "unsloth/Qwen3.8-Flash-Next-GGUF",
-   "revision": "766911a6b7369840a91dbcd95f9f997acaab6cd6"
+   "revision": "d96201194f103c906994f283f504209dc8d2a10c"
   }
  },
  "programs": {
@@ -106,6 +106,7 @@
     "program/kernel/experts.loom",
     "program/kernel/f32_projection.loom",
     "program/kernel/gdn.loom",
+    "program/kernel/gdn_decode.loom",
     "program/kernel/gdn_fusion.loom",
     "program/kernel/gdn_window.loom",
     "program/kernel/hyperconnection.loom",
@@ -253,6 +254,7 @@
     "program/kernel/experts.loom",
     "program/kernel/f32_projection.loom",
     "program/kernel/gdn.loom",
+    "program/kernel/gdn_decode.loom",
     "program/kernel/gdn_fusion.loom",
     "program/kernel/gdn_window.loom",
     "program/kernel/hyperconnection.loom",
@@ -545,7 +547,7 @@
        "files": [
         {
          "path": "parameter/mtp.gguf",
-         "origin": "@quantized/mtp-Qwen3.8-Flash-Next-Q8_0.gguf",
+         "origin": "@quantized/MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf",
          "format": "gguf"
         }
        ]
@@ -652,7 +654,7 @@
        "files": [
         {
          "path": "parameter/mtp.gguf",
-         "origin": "@quantized/mtp-Qwen3.8-Flash-Next-Q8_0.gguf",
+         "origin": "@quantized/MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf",
          "format": "gguf"
         }
        ]
