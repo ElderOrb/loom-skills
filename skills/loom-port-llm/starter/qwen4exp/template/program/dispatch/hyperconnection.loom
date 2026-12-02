@@ -10,7 +10,7 @@ config.decl @flash_next.hc_down_schedule : %value: index where [range(%value, 0,
 // Decode mixer designs (config.loom); every alternative is bit-identical.
 config.decl @flash_next.hc_decode_down : %value: index where [range(%value, 0, 10)]
 
-config.decl @flash_next.hc_decode_up : %value: index where [range(%value, 0, 4)]
+config.decl @flash_next.hc_decode_up : %value: index where [range(%value, 0, 4), multiple_of(%value, 2)]
 
 config.decl @flash_next.hc_decode_combine : %value: index where [range(%value, 0, 1)]
 

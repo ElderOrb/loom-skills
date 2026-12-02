@@ -212,7 +212,9 @@ def build(a, cfg, tokenizer):
     check(cfg)
     gguf_dir = os.path.dirname(os.path.abspath(cfg["gguf"]))
     meta, mtp, mmproj = meta_for(cfg, gguf_dir)
-    check_bf16_packed(catalog.split_parts(os.path.abspath(cfg["gguf"])) + ([mtp] if mtp else []))
+    weights = catalog.split_parts(os.path.abspath(cfg["gguf"])) + ([mtp] if mtp else [])
+    if all(os.path.exists(path) for path in weights):   # a missing part gets catalog.build's own message below
+        check_bf16_packed(weights)
     files = {"model": [os.path.basename(p) for p in catalog.split_parts(os.path.abspath(cfg["gguf"]))],
              "draft": [os.path.basename(mtp)] if mtp else [], "vision": [os.path.basename(mmproj)] if mmproj else []}
 

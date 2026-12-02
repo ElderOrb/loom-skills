@@ -17,7 +17,7 @@ func.decl pure @flash_next_token_workers(%capacity: index, %groups_per_token: in
 
 config.decl @flash_next.hc_decode_down : %value: index where [range(%value, 0, 10)]
 
-config.decl @flash_next.hc_decode_up : %value: index where [range(%value, 0, 4)]
+config.decl @flash_next.hc_decode_up : %value: index where [range(%value, 0, 4), multiple_of(%value, 2)]
 
 config.decl @flash_next.hc_prefetch_bytes : %value: index where [range(%value, 0, 3481600), multiple_of(%value, 65536)]
 
