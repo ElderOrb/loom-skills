@@ -6,7 +6,8 @@ usage: uplift_reuse.py RESULT_DIR --repo loom-fun/NAME [--revision SHA] [--sdk X
 The method: qualify a fix's final commit on its PR branch with publish off, review, merge, then publish THAT run's
 combined result (devlab-uplift.yml `from_run`) instead of qualifying the same package again from main (1.5-2 h per
 model). Reuse is allowed only when the measured commit is exactly what was reviewed and merged: the record's generator
-commit must be the head commit of a merged pull request into main. The card then cites that reviewed commit, and
+commit must be the head commit of a merged pull request into main, or a commit of main's own (first-parent) history,
+such as a publishing run dispatched from main whose publication failed after it qualified. The card then cites that reviewed commit, and
 publishing the run is what a publishing run at merge time would have published. Any push after the measured run
 changes the head, so reuse is refused and the model is measured again.
 
@@ -36,7 +37,14 @@ def merged_pulls(sha):
             if p.get("merged_at") and p["base"]["ref"] == "main" and p["head"]["sha"] == sha]
 
 
-def reuse_refusal(record, repo, revision=None, sdk=None, pulls=merged_pulls):
+def on_main(sha):
+    """True when SHA is a commit of main's own history (a merge or a commit made on main), which was reviewed when it
+    landed; an intermediate commit of a merged branch is not."""
+    r = subprocess.run(["git", "rev-list", "--first-parent", "origin/main"], capture_output=True, text=True)
+    return r.returncode == 0 and sha in r.stdout.split()
+
+
+def reuse_refusal(record, repo, revision=None, sdk=None, pulls=merged_pulls, main_commit=on_main):
     """Why RECORD (a combined qualification.json) must not be published without measuring again, or None."""
     if record.get("baseline_repo") != repo:
         return f"the run qualified {record.get('baseline_repo')}, not {repo}"
@@ -47,7 +55,7 @@ def reuse_refusal(record, repo, revision=None, sdk=None, pulls=merged_pulls):
     if record.get("verdict") != "pass":
         return "the run did not pass; only a passing qualification is published from a finished run"
     generator = record.get("generator_revision") or ""
-    if not pulls(generator):
+    if not main_commit(generator) and not pulls(generator):
         return (f"the measured commit {generator[:12]} is not the head of a merged pull request into main: "
                 "the reviewed code differs from the measured code (a push after the run, or not merged yet)")
     return None
