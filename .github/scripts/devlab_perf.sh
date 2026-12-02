@@ -721,16 +721,17 @@ gufo_sha() {   # gufo_sha FILE -> its content sha256: an HF cache snapshot entry
   if [[ $b =~ ^[0-9a-f]{64}$ ]]; then echo "$b"; else sha256sum "$1" | cut -d' ' -f1; fi
 }
 gufo_path() {   # gufo_path OWNER/REPO[@REV]/FILE -> a local file: the user's HF cache (LOCAL_HF_CACHE=1, never copied), else a download into $WORK/hf
-  local f=$1 r rev=main name; r=${f%/*}; name=${f##*/}; [[ $r == *@* ]] && { rev=${r#*@}; r=${r%@*}; }
+  local f=$1 r rev=main name   # OWNER/REPO[@REV]/PATH, PATH may name a subdirectory (MTP/x.gguf)
+  r=$(cut -d/ -f1-2 <<< "$f"); name=$(cut -d/ -f3- <<< "$f"); [[ $r == *@* ]] && { rev=${r#*@}; r=${r%@*}; }
   if [ "${LOCAL_HF_CACHE:-0}" = 1 ]; then
     local hub=${HF_HOME:-$HOME/.cache/huggingface}/hub/models--${r//\//--} c
     for c in "$hub"/snapshots/$([ "$rev" = main ] && echo '*' || echo "$rev")*/"$name"; do [ -f "$c" ] && { echo "$c"; return 0; }; done
   fi
-  local dst=$WORK/hf/$r/$rev/$name n k all=$name
+  local dst=$WORK/hf/$r/$rev/$name n k all=${name##*/}
   if [[ $name =~ ^(.*)-00001-of-([0-9]{5})\.gguf$ ]]; then all=; n=$((10#${BASH_REMATCH[2]}))   # a split GGUF: every shard, same directory
     for k in $(seq 1 $n); do all="$all $(printf '%s-%05d-of-%s.gguf' "${BASH_REMATCH[1]##*/}" "$k" "${BASH_REMATCH[2]}")"; done; fi
   for k in $all; do local d=${dst%/*}/$k
-    [ -f "$d" ] || { mkdir -p "${d%/*}" && curl -fsSL --retry 3 ${HF_TOKEN:+-H "Authorization: Bearer $HF_TOKEN"} "https://huggingface.co/$r/resolve/$rev/$( [[ $name == */* ]] && echo "${name%/*}/" )$k" -o "$d.part" && mv "$d.part" "$d"; } || return 1
+    [ -f "$d" ] || { mkdir -p "${d%/*}" && curl -fsSL --retry 3 ${HF_TOKEN:+-H "Authorization: Bearer $HF_TOKEN"} "https://huggingface.co/$r/resolve/$rev/$( [[ $name == */* ]] && echo "${name%/*}/" )${k##*/}" -o "$d.part" && mv "$d.part" "$d"; } || return 1
   done
   echo "$dst"
 }
@@ -757,7 +758,8 @@ gufo_up() {   # gufo_up on|off: Gufo's OpenAI server (gufo serve llm) in its rel
   # the whole HF hub for cache files (snapshot entries link into blobs/, which may link on into a deduplicating store), else each file's directory
   local hub=${HF_HOME:-$HOME/.cache/huggingface}/hub rargs=$args; vols=
   for m in "$mf" ${df:+"$df"} ${pf:+"$pf"}; do
-    if [[ $m == "$hub"/* ]]; then [[ $vols == *"-v $hub:"* ]] || vols="$vols -v $hub:$hub:ro"; else vols="$vols -v ${m%/*}:${m%/*}:ro"; fi
+    local d=${m%/*}; [[ $m == "$hub"/* ]] && d=$hub
+    [[ $vols == *"-v $d:"* ]] || vols="$vols -v $d:$d:ro"   # one mount per directory (docker refuses a duplicate mount point)
   done
   echo "$args" | sed -e "s#${HF_HOME:-$HOME/.cache/huggingface}/hub/#hfcache:#g" -e "s#$WORK/hf/#hf:#g" > "$out/gufo_args_$1.txt"
   { echo "image $img"; docker image inspect --format '{{index .RepoDigests 0}}' "${img%@*}" 2>/dev/null; docker run --rm "$img" gufo --version 2>/dev/null | head -3; } > "$out/gufo_version.txt"
