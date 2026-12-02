@@ -196,6 +196,7 @@ def build(a, cfg, tokenizer):
         if mtp and (bench.get("draft") or {}).get("kind") == "mtp":   # a draft-off build (SPEC=off) records no drafter
             bench["mtp"] = {"gguf": mtp, "layers": (cfg.get("mtp") or {}).get("layers", [])}
         elif not (bench.get("draft") or {}).get("kind"):
+            bench.pop("mtp", None)   # carried over from a published drafting card's config
             bench.pop("serve", None)   # the drafting package's serve flags (catalog.py writes them for the MTP variant only)
 
     catalog.build(a, cfg, TEMPLATE, tokenizer, cat=meta, port_files=files, key=None, post=post)
