@@ -484,6 +484,35 @@ def compare(request, out, job_dir=None):
     return summary["runner"], gates, metrics
 
 
+def hub_file(repo, revision, path):
+    token = os.environ.get("HF_TOKEN")
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    with urlopen(Request(f"https://huggingface.co/{repo}/resolve/{revision}/{path}", headers=headers), timeout=120) as response:
+        return response.read()
+
+
+def published_candidate(request, measured, dest):
+    """The whole published package of request["candidate_programs"] (every program set, not only the one this GPU's
+    preset installed) with the kit's program fixes, in DEST; every program file this GPU measured must be in it
+    byte for byte. Both GPUs stage the same package from it."""
+    sys.path.insert(0, str(ROOT / "skills/loom-port-llm/starter"))
+    import vt_pages
+    repo, _, revision = request["candidate_programs"].partition("@")
+    tree = hub_json(f"api/models/{repo}/tree/{revision}?recursive=1")
+    names = [entry["path"] for entry in tree if entry.get("type") == "file" and (
+        entry["path"].startswith(("program/", "gen/")) or "/" not in entry["path"] and (
+            entry["path"].endswith(".loom") or entry["path"] in ("tokenizer.json", "model.json", "llm_config.json")))]
+    for name in names:
+        data = hub_file(repo, revision, name)
+        if name.startswith("program/") and name.endswith("/llm.loom") or name == "program/llm.loom":
+            data = vt_pages.fix_listed(data.decode("utf-8")).encode("utf-8")
+        (dest / name).parent.mkdir(parents=True, exist_ok=True)
+        (dest / name).write_bytes(data)
+    for path in sorted((measured / "program").rglob("*")):
+        if path.is_file() and (dest / path.relative_to(measured)).read_bytes() != path.read_bytes():
+            raise ValueError(f"measured {path.relative_to(measured)} differs from the published candidate's")
+
+
 def stage_package(local, out, baseline_model, baseline_lock, candidate_install, request):
     model = sdk_package.carry_over(baseline_model, load(local / "model.json"))
     cfg = portable_config(load(local / "llm_config.json"))
@@ -759,9 +788,13 @@ def cmd_collect(args):
             raise ValueError(f"{dest} already exists; use a new output directory")
         with tempfile.TemporaryDirectory(dir=args.output) as scratch:
             portable = Path(scratch) / "package"
-            stage_package(candidate, portable, load(args.plan / "baseline_model.json"),
+            source = candidate
+            if request.get("candidate_programs"):   # the published package, every program set (this GPU measured one of them)
+                source = Path(scratch) / "published"
+                published_candidate(request, candidate, source)
+            stage_package(source, portable, load(args.plan / "baseline_model.json"),
                           load(args.plan / "baseline_lock.json"), new_install, request)
-            if card_lib.programs_sha256(portable) != candidate_programs:
+            if not request.get("candidate_programs") and card_lib.programs_sha256(portable) != candidate_programs:
                 raise ValueError("portable package programs differ from those measured on DevLab")
             portable.rename(dest)
         package = dest
