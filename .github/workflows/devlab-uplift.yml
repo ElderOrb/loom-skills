@@ -182,14 +182,15 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Require a finished devlab-uplift run of this repository
+      - name: Require main and a successful devlab-uplift dispatch of this repository
         env:
           GH_TOKEN: ${{ github.token }}
           FROM_RUN: ${{ inputs.from_run }}
         run: |
+          [ "$GITHUB_REF" = refs/heads/main ] || { echo "::error::publish a finished run from main only"; exit 1; }
           [[ "$FROM_RUN" =~ ^[0-9]+$ ]] || { echo "::error::from_run must be a run id"; exit 1; }
-          gh run view "$FROM_RUN" --repo "$GITHUB_REPOSITORY" --json workflowName,status \
-            --jq 'if .workflowName == "Single-model SDK uplift" and .status == "completed" then "ok" else error("not a finished uplift run") end'
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$FROM_RUN" \
+            --jq 'if .path == ".github/workflows/devlab-uplift.yml" and .event == "workflow_dispatch" and .status == "completed" and .conclusion == "success" then .head_sha else error("not a successful devlab-uplift dispatch") end' > from_sha.txt
       - uses: actions/download-artifact@v4
         with:
           name: uplift-result
@@ -200,10 +201,18 @@ jobs:
         env:
           MODEL_REPO: ${{ inputs.repo }}
           BASELINE_REVISION: ${{ inputs.baseline_revision }}
+          CANDIDATE_SDK: ${{ inputs.candidate_sdk }}
         run: |
           python -m pip install --quiet gguf numpy jinja2 pyyaml tokenizers
           python fleet/uplift_eligibility.py "$MODEL_REPO"
-          python fleet/uplift_reuse.py result --repo "$MODEL_REPO" --revision "$BASELINE_REVISION" --main HEAD
+          # the record's generator commit must be the commit that run executed
+          python - <<'PY'
+          import json, sys
+          record = json.load(open("result/qualification.json"))["generator_revision"]
+          run = open("from_sha.txt").read().strip()
+          sys.exit(0 if record == run else f"the record's generator commit {record} is not the commit run {run} executed")
+          PY
+          python fleet/uplift_reuse.py result --repo "$MODEL_REPO" --revision "$BASELINE_REVISION" --sdk "$CANDIDATE_SDK" --main origin/main
       - uses: actions/upload-artifact@v4
         with:
           name: uplift-result
