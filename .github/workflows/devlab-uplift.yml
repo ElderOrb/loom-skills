@@ -22,6 +22,9 @@ on:
         description: Publish a passing candidate or stage and file an issue on failure
         default: true
         type: boolean
+      from_run:
+        description: Publish this finished qualify-only run of the same model (no new DevLab measurement; fleet/uplift_reuse.py checks main builds the measured package)
+        type: string
 
 permissions:
   contents: read
@@ -32,6 +35,7 @@ concurrency:
 
 jobs:
   plan:
+    if: inputs.from_run == ''
     runs-on: ubuntu-24.04
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
@@ -162,9 +166,57 @@ jobs:
           overwrite: true
           retention-days: 14
 
+  # Publish a finished qualify-only run (the reviewed fix was measured on its branch, then merged): no second
+  # DevLab qualification when main builds the very package that run measured.
+  reuse:
+    if: inputs.from_run != ''
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Require a finished devlab-uplift run of this repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FROM_RUN: ${{ inputs.from_run }}
+        run: |
+          [[ "$FROM_RUN" =~ ^[0-9]+$ ]] || { echo "::error::from_run must be a run id"; exit 1; }
+          gh run view "$FROM_RUN" --repo "$GITHUB_REPOSITORY" --json workflowName,status \
+            --jq 'if .workflowName == "Single-model SDK uplift" and .status == "completed" then "ok" else error("not a finished uplift run") end'
+      - uses: actions/download-artifact@v4
+        with:
+          name: uplift-result
+          path: result
+          run-id: ${{ inputs.from_run }}
+          github-token: ${{ github.token }}
+      - name: Check that main publishes the measured package
+        env:
+          MODEL_REPO: ${{ inputs.repo }}
+          BASELINE_REVISION: ${{ inputs.baseline_revision }}
+        run: |
+          python -m pip install --quiet gguf numpy jinja2 pyyaml tokenizers
+          python fleet/uplift_eligibility.py "$MODEL_REPO"
+          python fleet/uplift_reuse.py result --repo "$MODEL_REPO" --revision "$BASELINE_REVISION" --main HEAD
+      - uses: actions/upload-artifact@v4
+        with:
+          name: uplift-result
+          path: result/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14
+
   publish:
-    needs: combine
-    if: always() && !cancelled() && inputs.publish && needs.combine.result == 'success'
+    needs: [combine, reuse]
+    if: >-
+      always() && !cancelled() && inputs.publish &&
+      (needs.combine.result == 'success' || needs.reuse.result == 'success')
     runs-on: ubuntu-24.04
     permissions:
       contents: read

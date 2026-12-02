@@ -16,6 +16,8 @@ def main():
     parser.add_argument("--gufo-bundle-run", type=int, help="run containing the bundle for the logits gate")
     parser.add_argument("--qualify-only", action="store_true", help="run DevLab without publishing")
     parser.add_argument("--dry-run", action="store_true", help="resolve the baseline and print the dispatch command")
+    parser.add_argument("--from-run", type=int, help="publish this finished qualify-only run instead of measuring again "
+                        "(the reviewed fix was qualified on its branch and merged; see fleet/uplift_reuse.py)")
     args = parser.parse_args()
     slug = args.model.removeprefix("loom-fun/")
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", slug) or ".." in slug or "--" in slug:
@@ -40,6 +42,8 @@ def main():
                "-f", f"publish={str(not args.qualify_only).lower()}"]
     if args.gufo_bundle_run:
         command.extend(["-f", f"gufo_bundle_run={args.gufo_bundle_run}"])
+    if args.from_run:
+        command.extend(["-f", f"from_run={args.from_run}"])
     print(shlex.join(command), flush=True)
     if not args.dry_run:
         subprocess.run(command, check=True)
