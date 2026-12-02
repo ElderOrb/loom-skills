@@ -19,10 +19,14 @@ import re
 import sys
 from pathlib import Path
 
+# parameters.file, experimental.hal.file, prepare.host_storage, runner.fence/join and ptr<@HalBuffer>: hrx-loom 0.3.0 (build.py stamps this pin).
+SDK_PIN = {"hrx_loom": "0.3.0", "source": "pypi", "hrx_system_sha": "e2c41a720363911c04606ce0f4417e2d55630352",
+           "wheel_sha256": "6252bb0df262351175bdb2c4aaca22ffa63d80d791659aa4d2fa5c92a0af426f"}
+
 # Control state: the generated header is [0, 2048) (its layout differs by drafter: gated verify, DFlash ...), then 16-byte
 # sampling records per row. The header grows to HEADER bytes; [2048, HEADER) belongs to this transform only.
 OLD_HEADER, HEADER = 2048, 2688
-CONTROL_AT = 2048   # (first request stage, checkpoint source, request root ordinal), i32 each
+CONTROL_AT = 2048   # (checkpoint source, request root ordinal), i32 each
 TABLE_AT = 2112     # [2112, 2624): request stage per packing shape, i32
 
 
@@ -125,8 +129,7 @@ def patch_storage(storage, row):
            "  %residual_main = scalar.muli %maximum, %staged_row : i64\n"
            "  %residual_slack = scalar.muli %ple_slack_rows, %hidden_row : i64\n"
            "  %residual_bytes = scalar.addi %residual_main, %residual_slack : i64\n")
-    hidden = int(re.search(r"%hidden_row = scalar\.constant (\d+) : i64", storage).group(1))
-    return sub1(storage, old, new, "residual size"), hidden
+    return sub1(storage, old, new, "residual size")
 
 
 def patch_prepare(prep):
@@ -141,23 +144,21 @@ def patch_prepare(prep):
   %ple_root = global.load @ple_root : buffer
   %ple_table_at = index.constant {TABLE_AT} : offset
   %ple_stages = buffer.view %state[%ple_table_at] : buffer -> view<128xi32>
-  %ple_first = scf.for %i = [%c0 to %count step %c1](%pf = %c0_i32 : i32) -> (i32) {{
+  scf.for %i = [%c0 to %count step %c1] {{
     %tokens = view.load %shape_view[%i, 0] : view<[%count]x2xi64> -> i64
     %tag = index.cast %i : index to i64
     %rstage = func.call @stage(%ple_root, %tag) : (buffer, i64) -> (i32)
     func.call @config_i64(%rstage, %tokens_key, %tokens) : (i32, buffer, i64)
     view.store %rstage, %ple_stages[%i] : i32, view<128xi32>
-    scf.yield %pf : i32
   }}
   %ple_record = scalar.constant 64 : i64
   %ple_records = scalar.muli %maximum, %ple_record : i64
   %ple_bytes = scalar.addi %ple_records, %ple_record : i64
   %ple_ordinal = func.call @ple_declare_requests(%ple_bytes, %ple_record) : (i64, i64) -> (i32)
   %ple_at = index.constant {CONTROL_AT} : offset
-  %ple_view = buffer.view %state[%ple_at] : buffer -> view<3xi32>
-  view.store %ple_first, %ple_view[0] : i32, view<3xi32>
-  view.store %checkpoint, %ple_view[1] : i32, view<3xi32>
-  view.store %ple_ordinal, %ple_view[2] : i32, view<3xi32>
+  %ple_view = buffer.view %state[%ple_at] : buffer -> view<2xi32>
+  view.store %checkpoint, %ple_view[0] : i32, view<2xi32>
+  view.store %ple_ordinal, %ple_view[1] : i32, view<2xi32>
 '''
     prep = sub1(prep, f"  %control_bytes = index.constant {OLD_HEADER} : offset\n", f"  %control_bytes = index.constant {HEADER} : offset\n",
                 "control header size")
@@ -200,13 +201,12 @@ def patch_control(control):
     read = f'''  // PLE_STREAM: request records for this epoch's token slots (after the proposal wrote the draft ids), then one
   // finite file read of every slot's PLE row into the residual staging region, joined before the target stage.
   %ple_at = index.constant {CONTROL_AT} : offset
-  %ple_view = buffer.view %control_state[%ple_at] : buffer -> view<3xi32>
-  %ple_first = view.load %ple_view[0] : view<3xi32> -> i32
-  %ple_source = view.load %ple_view[1] : view<3xi32> -> i32
-  %ple_ordinal = view.load %ple_view[2] : view<3xi32> -> i32
+  %ple_view = buffer.view %control_state[%ple_at] : buffer -> view<2xi32>
+  %ple_source = view.load %ple_view[0] : view<2xi32> -> i32
+  %ple_ordinal = view.load %ple_view[1] : view<2xi32> -> i32
   %ple_table_at = index.constant {TABLE_AT} : offset
   %ple_stages = buffer.view %control_state[%ple_table_at] : buffer -> view<128xi32>
-  %ple_stage = view.load %ple_stages[%shape_index] : view<128xi32> -> i32
+  %ple_stage = view.load %ple_stages[@@SHAPE@@] : view<128xi32> -> i32
   %ple_requests = func.call @ple_request_storage(%ple_ordinal) : (i32) -> (ref<@HalBuffer>)
   %ple_req = ref.borrow %ple_requests : ref<@HalBuffer> -> ptr<@HalBuffer>
   %ple_work = func.call @execute_3(%ple_stage, %metadata, %tokens, %ple_req) : (i32, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>) -> (i64)
@@ -240,6 +240,8 @@ def patch_control(control):
   func.call @ple_join(%ple_ready_ptr) : (ptr<@HalFence>)
   ref.release %ple_ready : ref<@HalFence>
 '''
+    # the shape whose target stage runs: a gated verify (occupancy gate) runs the anchors-only shape %eff_index
+    read = read.replace("@@SHAPE@@", "%eff_index" if "  %eff_index = " in m.group(0) else "%shape_index")
     start = m.end() - len(anchor)
     return control[:start] + read + control[start:]
 
@@ -252,7 +254,7 @@ def kernel_cases(cfg, cases, out, ks=""):
     i = next((k for k, c in enumerate(cases) if re.match(r"\s*check\.case public @ple_prep \{", c)), None)
     if i is None:
         return cases
-    ids = np.load(f"{out}/p_ids{ks}.npy"); tab = np.load(f"{out}/p_tab{ks}.npy").reshape(-1)
+    ids = np.load(f"{out}/p_ids{ks}.npy"); tab = np.load(f"{out}/p_tab{ks}.npy", mmap_mode="r").reshape(-1)
     t, row = len(ids), tab.size // cfg["vocab"]
     base = -(-t // 64) * 64 * cfg["hidden"] * 4
     stage = np.zeros(base + t * row, np.int8)
@@ -287,21 +289,20 @@ def kernel_cases(cfg, cases, out, ks=""):
 
 
 def main(pkg):
+    """Patches every file in memory first, then writes them: a failed match leaves the package untouched."""
     p = Path(pkg) / "program"
-    storage = (p / "storage.loom").read_text()
-    storage, hidden = patch_storage(storage, 0)   # row filled below
-    llm, row = patch_llm((p / "llm.loom").read_text(), hidden)
-    storage, _ = patch_storage((p / "storage.loom").read_text(), row)
-    (p / "llm.loom").write_text(llm)
-    (p / "storage.loom").write_text(storage)
-    (p / "prepare.loom").write_text(patch_prepare((p / "prepare.loom").read_text()))
-    (p / "control.loom").write_text(patch_control((p / "control.loom").read_text()))
-    for name in ("service.loom", "vision_control.loom"):
-        f = p / name
-        if f.exists():
-            f.write_text(explicit_hal(f.read_text()))
+    files = {n: (p / n).read_text() for n in ("llm.loom", "storage.loom", "prepare.loom", "control.loom")}
+    hidden = int(re.search(r"%hidden_row = scalar\.constant (\d+) : i64", files["storage.loom"]).group(1))
+    files["llm.loom"], row = patch_llm(files["llm.loom"], hidden)
+    files["storage.loom"] = patch_storage(files["storage.loom"], row)
+    files["prepare.loom"] = patch_prepare(files["prepare.loom"])
+    files["control.loom"] = patch_control(files["control.loom"])
+    for n in ("service.loom", "vision_control.loom"):
+        if (p / n).exists():
+            files[n] = explicit_hal((p / n).read_text())
+    for n, text in files.items():
+        (p / n).write_text(text)
     print(f"ple_stream: per_layer_token_embd rows ({row} B/token) read per epoch with parameters.file + read_indirect")
-
 
 if __name__ == "__main__":
     main(sys.argv[1])
