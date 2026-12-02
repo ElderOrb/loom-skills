@@ -7,9 +7,9 @@ token's whole PLE row, every layer), reads those rows from the GGUF into a stagi
 allocation, joins the read, then runs the unchanged target stage, whose g_ple_prep reads the staged row of its
 token slot instead of the table row of its token id. The table is never bound, so it is never made resident.
 
-Staging region: residual bytes [tp * hidden * 4, tp * hidden * 4 + t * row) where t is the stage's token count and
+Staging region: residual bytes [tp * R, tp * R + t * row) (R: the residual row bytes) where t is the stage's token count and
 tp is t rounded up to 64 (the largest residual extent a stage uses); the residual allocation grows by
-maximum * row + 64 * hidden * 4. Request records live in a cached-host root declared at preparation
+maximum * row + 64 * R. Request records live in a cached-host root declared at preparation
 (u64 count at 0, records at 64). The controller moves to the explicit HAL ownership contract (ptr<@HalBuffer>),
 which read_indirect requires; the text service stays at ABI version 1.
 
@@ -100,13 +100,30 @@ kernel.def export("g_ple_req") @g_ple_req(%tokens: index) {{
         raise SystemExit("ple_stream: no per_layer_token_embd binding")
     vt = tab[0]
     llm = re.sub(r'  %ple_table = command\.parameter %weights, "per_layer_token_embd\.weight" : view<\d+xi8>\n', "", llm)
-    n = llm.count("%ple_table, %pp, %ple_norm, %ple) : [index](index, buffer, buffer, " + vt)
-    llm = llm.replace("%ple_table, %pp, %ple_norm, %ple) : [index](index, buffer, buffer, " + vt,
-                      "%h, %pp, %ple_norm, %ple) : [index](index, buffer, buffer, buffer")
-    if not vision:
-        n += llm.count("%ple_table, %pp, %ple_norm, %ple) : [index](index, buffer, " + vt)
-        llm = llm.replace("%ple_table, %pp, %ple_norm, %ple) : [index](index, buffer, " + vt,
-                          "%h, %pp, %ple_norm, %ple) : [index](index, buffer, buffer")
+    # g_ple_prep reads the staged rows from the buffer the controller reads them into: the residual allocation, the command's
+    # second launch binding (after %weights). Its name differs by drafter (%h with MTP, %features with DFlash, whose residual
+    # rows also carry the tapped layers); a stage-local scratch of the same name would read garbage.
+    old_tail = ", %pp, %ple_norm, %ple) : [index](index, buffer, buffer, " + vt
+    plain_tail = ", %pp, %ple_norm, %ple) : [index](index, buffer, " + vt
+    out, pos, n = [], 0, 0
+    for m in re.finditer(r'^command\.def [^\n]*?@\w+\(\) launch\(([^)]*)\) \{\n', llm, re.M):
+        end = llm.find("\ncommand.def ", m.end())
+        end = len(llm) if end < 0 else end
+        body = llm[m.end():end]
+        if "%ple_table" not in body:
+            continue
+        params = [a.split(":")[0].strip() for a in m.group(1).split(",")]
+        if len(params) < 2 or params[0] != "%weights":
+            raise SystemExit(f"ple_stream: unexpected launch bindings {params[:3]} around g_ple_prep")
+        res = params[1]
+        k = body.count("%ple_table" + old_tail)
+        body = body.replace("%ple_table" + old_tail, res + ", %pp, %ple_norm, %ple) : [index](index, buffer, buffer, buffer")
+        if not vision:
+            k += body.count("%ple_table" + plain_tail)
+            body = body.replace("%ple_table" + plain_tail, res + ", %pp, %ple_norm, %ple) : [index](index, buffer, buffer")
+        out += [llm[pos:m.end()], body]
+        pos, n = end, n + k
+    llm = "".join(out) + llm[pos:]
     if n < 1 or "%ple_table" in llm:
         raise SystemExit(f"ple_stream: g_ple_prep launches not rewritten ({n})")
     mid = ", %metadata" if vision else ""
@@ -246,9 +263,9 @@ def patch_control(control):
     return control[:start] + read + control[start:]
 
 
-def kernel_cases(cfg, cases, out, ks=""):
+def kernel_cases(cfg, cases, out, ks="", llm_text=None):
     """make_kernel_tests.py: the @ple_prep case reads its rows from a staging buffer laid out as the streamed program's
-    residual region (base tp * hidden * 4, one row per token slot), and a @ple_requests case checks g_ple_req's count and
+    residual region (base tp * residual row bytes, one row per token slot), and a @ple_requests case checks g_ple_req's count and
     records against numpy."""
     import numpy as np
     i = next((k for k, c in enumerate(cases) if re.match(r"\s*check\.case public @ple_prep \{", c)), None)
@@ -256,7 +273,9 @@ def kernel_cases(cfg, cases, out, ks=""):
         return cases
     ids = np.load(f"{out}/p_ids{ks}.npy"); tab = np.load(f"{out}/p_tab{ks}.npy", mmap_mode="r").reshape(-1)
     t, row = len(ids), tab.size // cfg["vocab"]
-    base = -(-t // 64) * 64 * cfg["hidden"] * 4
+    # the residual row stride the patched kernels use (hidden * 4, times the tapped layers with DFlash)
+    m = re.search(r"%hid_bytes = index\.constant (\d+) : offset", llm_text or "")
+    base = -(-t // 64) * 64 * (int(m.group(1)) if m else cfg["hidden"] * 4)
     stage = np.zeros(base + t * row, np.int8)
     for s, v in enumerate(ids):
         stage[base + s * row:base + (s + 1) * row] = tab[v * row:(v + 1) * row]

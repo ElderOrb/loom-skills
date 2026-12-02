@@ -4017,7 +4017,7 @@ if True:   # coverage: a case for every kernel the package launches
         print(f"coverage: no case launches {_k}")
 if os.environ.get("PLE_STREAM") == "1" and cfg.get("ple"):   # choice memory.ple_stream: g_ple_prep reads staged rows; g_ple_req writes the read records
     import ple_stream  # noqa: E402
-    cases = ple_stream.kernel_cases(cfg, cases, out, KS)
+    cases = ple_stream.kernel_cases(cfg, cases, out, KS, _pkg_llm_text())
 if flash2_deep_from(cfg):   # gen_llm.py launches the deep pairs' kernel after every one-tile prefill flash launch
     cases = [re.sub(r"^( *)kernel\.launch @g_attention_flash2\[(.*)$", r"\g<0>\n\1kernel.launch @g_attention_flash2_deep[\2", c,
                     flags=re.M) for c in cases] + DEEP_CASES   # these launch the two kernels as they test them

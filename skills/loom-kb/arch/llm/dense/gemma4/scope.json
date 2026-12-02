@@ -49,7 +49,7 @@
    "set": {
     "memory.ple_stream": true
    },
-   "evidence": "PR #1785, DevLab Strix runs 46902246763 / 46906288282 (base vs streamed rebuild, one runner each): E4B GTT 21.06 -> 19.13 GB (the 1.80 GiB table), decode 91.5 -> 89.7 tok/s (-2.0 %), decode_32k -2.8 %, prefill -0.7..-1.4 %, dev gates pass."
+   "evidence": "PR #1785, DevLab Strix runs 46902246763 / 46906288282 (base vs streamed rebuild, one runner each): E4B GTT 21.06 -> 19.13 GB (the 1.80 GiB table), decode 91.5 -> 89.7 tok/s (-2.0 %), decode_32k -2.8 %, prefill -0.7..-1.4 %, dev gates pass. Uplift qualification 46912122683 (E4B, both GPUs): pass, every row within -2 % except Strix streams4 -5.0 %."
   }
  ]
 }
