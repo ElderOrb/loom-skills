@@ -1068,7 +1068,7 @@ for dev, n in chunks.items():
         alt = copy.deepcopy(card["presets"][first])
         alt["execution"]["prefill_capacity"] = n
         card["presets"][f"{first}{dual_target.PRESET_SUFFIXES[dev]}"] = alt
-if os.environ.get("PLE_STREAM") == "1":   # experimental: per-layer-embedding rows read from the checkpoint per epoch (ple_stream.py)
+if os.environ.get("PLE_STREAM") == "1" and cfg.get("ple"):   # choice memory.ple_stream: per-layer-embedding rows read from the checkpoint per epoch (ple_stream.py)
     import ple_stream  # noqa: E402
     ple_stream.main(pkg)
 # Dual-target (RDNA3 + RDNA4) programs: every program file that has a `K_rdna4` twin kernel selects it per device

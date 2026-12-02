@@ -39,6 +39,17 @@
     "sampling.final_softcap": true
    },
    "evidence": "Every gemma4 config names its final logit softcap final_softcap (30.0), which the kit never read: temperature sampling and the host logits readback used uncapped logits (logits gate on E2B/E4B/12B/31B/26B, runs 43709383032 / 43712511169: top-5 log-probs about 2x llama.cpp's, e.g. 'You' -19.55 vs -9.12). llama.cpp applies the cap (gemma4 graph). Greedy output is unchanged."
+  },
+  {
+   "when": {
+    "has": [
+     "ple"
+    ]
+   },
+   "set": {
+    "memory.ple_stream": true
+   },
+   "evidence": "PR #1785, DevLab Strix runs 46902246763 / 46906288282 (base vs streamed rebuild, one runner each): E4B GTT 21.06 -> 19.13 GB (the 1.80 GiB table), decode 91.5 -> 89.7 tok/s (-2.0 %), decode_32k -2.8 %, prefill -0.7..-1.4 %, dev gates pass."
   }
  ]
 }

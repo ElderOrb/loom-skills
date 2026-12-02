@@ -19,8 +19,11 @@ import re
 import sys
 from pathlib import Path
 
-TABLE_AT = 1688     # control state: [1688, 1944) request stage per packing shape (i16)
-CONTROL_AT = 1676   # control state: [1664, 1676) draft view; then first request stage, checkpoint source, request root
+# Control state: the generated header is [0, 2048) (its layout differs by drafter: gated verify, DFlash ...), then 16-byte
+# sampling records per row. The header grows to HEADER bytes; [2048, HEADER) belongs to this transform only.
+OLD_HEADER, HEADER = 2048, 2688
+CONTROL_AT = 2048   # (first request stage, checkpoint source, request root ordinal), i32 each
+TABLE_AT = 2112     # [2112, 2624): request stage per packing shape, i32
 
 
 def sub1(text, old, new, what):
@@ -133,18 +136,17 @@ def patch_prepare(prep):
                 '// "llm_ple_requests"\nglobal.rodata.def @ple_root = bytes("' + b"llm_ple_requests".hex() + '")\n',
                 "prepare imports")
     old = "  %smaller = scalar.cmpi ult, %maximum, %prefill : i64\n"
-    new = f'''  // PLE_STREAM: one request stage per packing shape (its stage id in the i16 table at TABLE_AT), the request root
+    new = f'''  // PLE_STREAM: one request stage per packing shape (its stage id in the table at TABLE_AT), the request root
   // (u64 count, then 64-byte records from byte 64), and the checkpoint source for parameters.file.
   %ple_root = global.load @ple_root : buffer
   %ple_table_at = index.constant {TABLE_AT} : offset
-  %ple_stages = buffer.view %state[%ple_table_at] : buffer -> view<128xi16>
+  %ple_stages = buffer.view %state[%ple_table_at] : buffer -> view<128xi32>
   %ple_first = scf.for %i = [%c0 to %count step %c1](%pf = %c0_i32 : i32) -> (i32) {{
     %tokens = view.load %shape_view[%i, 0] : view<[%count]x2xi64> -> i64
     %tag = index.cast %i : index to i64
     %rstage = func.call @stage(%ple_root, %tag) : (buffer, i64) -> (i32)
     func.call @config_i64(%rstage, %tokens_key, %tokens) : (i32, buffer, i64)
-    %rstage16 = scalar.trunci %rstage : i32 to i16
-    view.store %rstage16, %ple_stages[%i] : i16, view<128xi16>
+    view.store %rstage, %ple_stages[%i] : i32, view<128xi32>
     scf.yield %pf : i32
   }}
   %ple_record = scalar.constant 64 : i64
@@ -157,6 +159,8 @@ def patch_prepare(prep):
   view.store %checkpoint, %ple_view[1] : i32, view<3xi32>
   view.store %ple_ordinal, %ple_view[2] : i32, view<3xi32>
 '''
+    prep = sub1(prep, f"  %control_bytes = index.constant {OLD_HEADER} : offset\n", f"  %control_bytes = index.constant {HEADER} : offset\n",
+                "control header size")
     return sub1(prep, old, new + old, "prepare request stages")
 
 
@@ -176,6 +180,11 @@ def explicit_hal(text):
 
 def patch_control(control):
     control = explicit_hal(control)
+    for name in ("header", "sampling_header"):
+        old = f"  %{name} = index.constant {OLD_HEADER} : offset\n"
+        if old not in control:
+            raise SystemExit(f"ple_stream: no %{name} = {OLD_HEADER} in control.loom")
+        control = control.replace(old, f"  %{name} = index.constant {HEADER} : offset\n")
     control = sub1(control, 'func.decl import("runner") @execute_5(',
                    'func.decl import("runner") @execute_3(%stage: i32, %b0: ptr<@HalBuffer>, %b1: ptr<@HalBuffer>, %b2: ptr<@HalBuffer>) -> (i64)\n\n'
                    'func.decl import("runner", "fence") @ple_fence(%work: i64) -> (ref<@HalFence>)\n\n'
@@ -196,9 +205,8 @@ def patch_control(control):
   %ple_source = view.load %ple_view[1] : view<3xi32> -> i32
   %ple_ordinal = view.load %ple_view[2] : view<3xi32> -> i32
   %ple_table_at = index.constant {TABLE_AT} : offset
-  %ple_stages = buffer.view %control_state[%ple_table_at] : buffer -> view<128xi16>
-  %ple_stage16 = view.load %ple_stages[%shape_index] : view<128xi16> -> i16
-  %ple_stage = scalar.extui %ple_stage16 : i16 to i32
+  %ple_stages = buffer.view %control_state[%ple_table_at] : buffer -> view<128xi32>
+  %ple_stage = view.load %ple_stages[%shape_index] : view<128xi32> -> i32
   %ple_requests = func.call @ple_request_storage(%ple_ordinal) : (i32) -> (ref<@HalBuffer>)
   %ple_req = ref.borrow %ple_requests : ref<@HalBuffer> -> ptr<@HalBuffer>
   %ple_work = func.call @execute_3(%ple_stage, %metadata, %tokens, %ple_req) : (i32, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>) -> (i64)
@@ -234,6 +242,48 @@ def patch_control(control):
 '''
     start = m.end() - len(anchor)
     return control[:start] + read + control[start:]
+
+
+def kernel_cases(cfg, cases, out, ks=""):
+    """make_kernel_tests.py: the @ple_prep case reads its rows from a staging buffer laid out as the streamed program's
+    residual region (base tp * hidden * 4, one row per token slot), and a @ple_requests case checks g_ple_req's count and
+    records against numpy."""
+    import numpy as np
+    i = next((k for k, c in enumerate(cases) if re.match(r"\s*check\.case public @ple_prep \{", c)), None)
+    if i is None:
+        return cases
+    ids = np.load(f"{out}/p_ids{ks}.npy"); tab = np.load(f"{out}/p_tab{ks}.npy").reshape(-1)
+    t, row = len(ids), tab.size // cfg["vocab"]
+    base = -(-t // 64) * 64 * cfg["hidden"] * 4
+    stage = np.zeros(base + t * row, np.int8)
+    for s, v in enumerate(ids):
+        stage[base + s * row:base + (s + 1) * row] = tab[v * row:(v + 1) * row]
+    np.save(f"{out}/p_stage{ks}.npy", stage)
+    old_ty, new_ty = f"tensor<{tab.size}xi8>", f"tensor<{stage.size}xi8>"
+    c = cases[i].replace(f'path("p_tab{ks}.npy") : {old_ty}', f'path("p_stage{ks}.npy") : {new_ty}')
+    c = c.replace(f"tensor<{t}xi32>, tensor<4xi32>, {old_ty}", f"tensor<{t}xi32>, tensor<4xi32>, {new_ty}")
+    c = c.replace(f"tensor<{t}xi32>, {old_ty}", f"tensor<{t}xi32>, {new_ty}")
+    assert old_ty not in c and "p_stage" in c, "ple_stream: @ple_prep case not rewritten"
+    cases[i] = c
+    vis = "%meta" in c
+    rec = np.zeros((1 + t) * 8, np.int64)
+    rec[0] = t
+    for s, v in enumerate(ids):
+        rec[8 + 8 * s:8 + 8 * s + 3] = (int(v) * row, base + s * row, row)
+    np.save(f"{out}/p_req{ks}.npy", rec.view(np.int8))
+    n = rec.size * 8
+    meta = "\n  %meta = check.generate.fill value(0) : tensor<4xi32>" if vis else ""
+    cases.append(f"""check.case public @ple_requests {{
+  %t = check.literal value({t}) : index
+  %ids = check.file.read.npy path("p_ids{ks}.npy") : tensor<{t}xi32>{meta}
+  %req = check.generate.fill value(0) : tensor<{n}xi8>
+  %e = check.file.read.npy path("p_req{ks}.npy") : tensor<{n}xi8>
+  kernel.launch @g_ple_req[%t](%t, %ids{", %meta" if vis else ""}, %req) : [index](index, tensor<{t}xi32>{", tensor<4xi32>" if vis else ""}, tensor<{n}xi8>)
+  check.expect.equal actual(%req) expected(%e) : tensor<{n}xi8>
+  check.return
+}}
+""")
+    return cases
 
 
 def main(pkg):
