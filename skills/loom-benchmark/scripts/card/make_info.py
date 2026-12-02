@@ -1094,6 +1094,8 @@ def cmd_perf(a):
             perf["baseline"]["sha256"] = a.baseline_sha256
         if a.baseline_model:   # another engine running ITS OWN model file (Gufo): named on the card, never the margin's baseline
             perf["baseline"]["model"] = {"file": a.baseline_model, "sha256": a.baseline_model_sha256, "label": a.baseline_label}
+        elif a.baseline_label:   # the same engine in another configuration (llama.cpp -lm mmap): its own column header
+            perf["baseline"]["label"] = a.baseline_label
     elif a.baseline_model:
         sys.exit("--baseline-model is for a further baseline engine (--backend NAME other than rocm)")
     if a.differs and "baseline" in perf:   # the main baseline too: a Loom-side note or a cell llama.cpp cannot run (rule: never silent)
@@ -1479,7 +1481,7 @@ def main(argv=None):
     p.add_argument("--baseline-name", default="llama.cpp")
     p.add_argument("--baseline-version", help="the baseline build, e.g. llamacpp-rocm/b1355 (a bare bNNNN tag is expanded)")
     p.add_argument("--backend", default="rocm", help="the llama.cpp backend measured: rocm (the card's baseline, with Loom) "
-                   "or another (vulkan): a baseline-only session recorded under performance.baselines.BACKEND")
+                   "or another (vulkan; rocm-mmap / vulkan-mmap with --baseline-label for a -lm mmap column): a baseline-only session recorded under performance.baselines.BACKEND")
     p.add_argument("--baseline-sha256", help="sha256 of the baseline release archive (--backend other than rocm)")
     p.add_argument("--power-mode", help="local sessions only: the platform power mode the job ran at (a key of the device preset's "
                    "power_modes, e.g. 123w for a Strix Halo in BIOS performance mode); every engine of the table measured in that job")
@@ -1487,7 +1489,7 @@ def main(argv=None):
     p.add_argument("--baseline-model", help="--backend other than rocm: the model FILE the engine ran when it is not the card's GGUF "
                    "(e.g. Gufo on its own OWNER/REPO/FILE): shown on the card, the column is then never the margin's baseline")
     p.add_argument("--baseline-model-sha256")
-    p.add_argument("--baseline-label", help="the column header of that engine (default its name)")
+    p.add_argument("--baseline-label", help="the column header of that engine (default its name; a llama.cpp backend: \"llama.cpp BACKEND\")")
     p.add_argument("--differs", action="append", help="a server setting that differs from the main baseline's or that this backend could not run, with the reason, one line (repeat)")
     p.add_argument("--fetched-programs", help="programs_sha256 captured by the job (its programs_sha256.txt): refused if "
                    "it differs from --package's, i.e. the card was republished after the run fetched it")

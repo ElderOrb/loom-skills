@@ -79,7 +79,8 @@
 #          llamac4[:M]          c4_steady.py on llama.cpp
 #          (llama[@vulkan|@rocm], llamac4[@vulkan|@rocm]: the same with the Vulkan build; files perf_llamacpp-vulkan_nN.jsonl. Modifiers
 #          after @backend pick the server configuration, e.g. llama@vulkan.np1:2 : .np1 one slot (Vulkan 36864 tokens, ROCm 65536;
-#          no 4-stream step), .perslot (Vulkan) 4 slots of 36864; files perf_llamacpp-vulkan.np1_nN.jsonl)
+#          no 4-stream step), .perslot (Vulkan) 4 slots of 36864, .mmap adds -lm mmap (a memory-matched column, with make_info.py perf --baseline-label, for a model whose
+#          per-layer embedding table llama.cpp otherwise copies into RAM: make_info.py perf --backend rocm-mmap); files perf_llamacpp-vulkan.np1_nN.jsonl)
 #          textmatch:V          text_match.py: first 50 tokens of perf.py's prompts on V, then on llama.cpp
 #          consistency:V:N      consistency.py N times (NOT DETERMINISTIC / concurrent mismatch counts)
 #          determinism:V:C:R    determinism.py (issue #39's script, when present)
@@ -642,6 +643,7 @@ llama_up() {   # llama_up [N_MAX]: llama.cpp with the experiment's llama_spec (n
   [ "$spec" = matched ] && { spec=$("$T" -I "$here/skills/loom-benchmark/scripts/card/matched_spec.py" "$repo") || { echo "FAIL: $repo is not in data/drafting_classification.json"; return 1; }; }
   spec=${spec//'{drafter}'/$drafter}
   [[ $MODS == *nodraft* ]] && spec=""   # .nodraft: the streams4 servers (benchmark rule: 4 streams run undrafted on every engine, Loom's occ_min gate too)
+  [[ $MODS == *mmap* ]] && spec="$spec -lm mmap"   # .mmap: memory-mapped weights (a per-layer embedding table stays file-backed, read on demand; default load mode "none" copies it into RAM)
   # N_MAX (the step's last parameter): a number sets --spec-draft-n-max (adding it when the spec has none), "d" = llama.cpp's
   # default (the flag removed). Diagnostic n-max sweep only (llama@rocm.np1:3:-:N); card runs use no N.
   if [ -n "${1:-}" ] && [ -n "$spec" ]; then

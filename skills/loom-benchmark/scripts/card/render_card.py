@@ -277,12 +277,16 @@ def no_draft_reason(repo):
 def column_name(b, x):
     """Name a further baseline by backend or engine label."""
     bl = x["baseline"]
+    if bl.get("label"):   # a further configuration of the same engine (llama.cpp -lm mmap): never the margin's baseline
+        return f"{bl['label']}, {LLAMA_BACKENDS.get(b.split('-')[0], b)}" if bl["name"] == "llama.cpp" else bl["label"]
     if bl["name"] == "llama.cpp":
         return f"llama.cpp {b.capitalize()}"
     return (bl.get("model") or {}).get("label") or bl["name"]
 
 
-ENGINE_NAMES = {"loom": "Loom", "llamacpp-rocm": "llama.cpp ROCm", "llamacpp-vulkan": "llama.cpp Vulkan", "gufo": "Gufo"}
+LLAMA_BACKENDS = {"rocm": "ROCm", "vulkan": "Vulkan"}
+ENGINE_NAMES = {"loom": "Loom", "llamacpp-rocm": "llama.cpp ROCm", "llamacpp-vulkan": "llama.cpp Vulkan", "llamacpp-rocm-mmap": "llama.cpp ROCm -lm mmap",
+                "llamacpp-vulkan-mmap": "llama.cpp Vulkan -lm mmap", "gufo": "Gufo"}
 
 
 def xsj_baseline_notes(engine, baseline):
@@ -650,13 +654,25 @@ def perf_section(L, info, facts, feats, d, g, here, ctx):
     others = {b: x["session"]["metrics"] for b, x in extra.items() if x["baseline"]["name"] != "llama.cpp"
               and any(k != "spec_acceptance" and m.get("loom") is not None
                       and valid_rate(x["session"]["metrics"].get(k, {}).get("baseline")) for k, (m, _) in rows.items())}
+    # A labelled llama.cpp configuration (-lm mmap) gets its own column, outside the best llama.cpp margin: the best of the
+    # backends that share its label.
+    configs = {}
+    for b, x in extra.items():
+        if x["baseline"]["name"] == "llama.cpp" and x["baseline"].get("label"):
+            configs.setdefault(x["baseline"]["label"], []).append(x["session"]["metrics"])
+    configs = {lb: ms for lb, ms in configs.items() if any(k != "spec_acceptance" and m.get("loom") is not None
+               and any(valid_rate(x.get(k, {}).get("baseline")) for x in ms) for k, (m, _) in rows.items())}
     headers = ["metric", "Loom"]
     if bname == "llama.cpp":
         headers.append("margin vs best llama.cpp")
     headers.append("Loom % of roofline")
     if bname != "llama.cpp":
         headers.append(f"margin vs {bname}")
+    headers.extend(f"margin vs {lb}" for lb in configs)
     headers.extend(f"margin vs {xnames[b]}" for b in others)
+    psrc0 = sources[sessions[primary]["source"]] if primary is not None else None
+    if psrc0 and psrc0["kind"] == "local" and psrc0.get("power_mode"):   # a local machine at a named power mode (rule 18)
+        L += [f"{GPUS[g]['short']} at the {psrc0['power_mode'].replace('w', ' W')} power limit (DevLab {GPUS[g]['runner']} runners are 85 W):", ""]
     L += ["| " + " | ".join(headers) + " |", "|" + "---|" * len(headers)]
 
     def marked(key, v, i, stale_keys):
@@ -686,6 +702,8 @@ def perf_section(L, info, facts, feats, d, g, here, ctx):
             ratio = pct(m.get("loom"), ceiling) + (f" {ABOVE}" if over100 else "")
             comparison = margin(m.get("loom"), margin_baseline(key, m, base, extra))
             cells = [comparison, ratio] if bname == "llama.cpp" else [ratio, comparison]
+            cells.extend(margin(m.get("loom"), max((v for v in (x.get(key, {}).get("baseline") for x in ms) if valid_rate(v)), default=None))
+                         for ms in configs.values())
             cells.extend(margin(m.get("loom"), metrics.get(key, {}).get("baseline")) for metrics in others.values())
         L.append("| " + " | ".join([label, loom, *cells]) + " |")
 
@@ -749,6 +767,8 @@ def perf_section(L, info, facts, feats, d, g, here, ctx):
     if bname == "llama.cpp":
         L.append("- Margin vs best llama.cpp: (Loom / max(ROCm, Vulkan) - 1) × 100 %, using the available measured "
                  "tokens/s for each row on this GPU. With only one valid backend, that backend is used.")
+    for lb in configs:
+        L.append(f"- Margin vs {lb}: (Loom / max(ROCm, Vulkan) - 1) × 100 % in that llama.cpp configuration; not part of the best llama.cpp margin.")
     if others or bname != "llama.cpp":
         L.append("- Other engine margins use (Loom / engine - 1) × 100 % for each row.")
     L.append("- Raw throughput, roofline ceilings and measurement sources are in [info.json](info.json).")
@@ -787,6 +807,8 @@ def perf_section(L, info, facts, feats, d, g, here, ctx):
             continue
         L.append(f"- {xnames[b]}: measured {text(xs['date'])}; source: {src_text(src)}{provenance}."
                  + (f" Archive sha256 {short(xb['sha256'])}." if xb.get("sha256") else ""))
+        for u in (xb.get("differs") or []) if xb.get("label") else []:   # a further configuration (-lm mmap): what differs from the defaults
+            L.append(f"  - {u}")
     for sha in sorted(set(stale.values())):
         L.append(f"- {STALE} Measured on programs other than this repository's (sha256 {short(sha)}, this repository's "
                  f"{short(here)}): the value describes another build of the package until a session re-measures it.")
