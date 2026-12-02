@@ -1094,6 +1094,8 @@ def cmd_perf(a):
             perf["baseline"]["sha256"] = a.baseline_sha256
         if a.baseline_model:   # another engine running ITS OWN model file (Gufo): named on the card, never the margin's baseline
             perf["baseline"]["model"] = {"file": a.baseline_model, "sha256": a.baseline_model_sha256, "label": a.baseline_label}
+        elif a.baseline_label:   # the same engine in another configuration (llama.cpp -lm mmap): its own column header
+            perf["baseline"]["label"] = a.baseline_label
     elif a.baseline_model:
         sys.exit("--baseline-model is for a further baseline engine (--backend NAME other than rocm)")
     if a.differs and "baseline" in perf:   # the main baseline too: a Loom-side note or a cell llama.cpp cannot run (rule: never silent)
@@ -1487,7 +1489,7 @@ def main(argv=None):
     p.add_argument("--baseline-model", help="--backend other than rocm: the model FILE the engine ran when it is not the card's GGUF "
                    "(e.g. Gufo on its own OWNER/REPO/FILE): shown on the card, the column is then never the margin's baseline")
     p.add_argument("--baseline-model-sha256")
-    p.add_argument("--baseline-label", help="the column header of that engine (default its name)")
+    p.add_argument("--baseline-label", help="the column header of that engine (default its name; a llama.cpp backend: \"llama.cpp BACKEND\")")
     p.add_argument("--differs", action="append", help="a server setting that differs from the main baseline's or that this backend could not run, with the reason, one line (repeat)")
     p.add_argument("--fetched-programs", help="programs_sha256 captured by the job (its programs_sha256.txt): refused if "
                    "it differs from --package's, i.e. the card was republished after the run fetched it")

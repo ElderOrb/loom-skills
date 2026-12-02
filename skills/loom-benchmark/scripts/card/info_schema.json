@@ -110,6 +110,7 @@
              "sha256": {"type": ["string", "null"], "description": "sha256 of the release archive the measurement ran"},
              "model": {"type": "object", "required": ["file"], "description": "Another engine running ITS OWN model file (not the card's GGUF), e.g. Gufo on unsloth UD-Q4_K_XL: shown on the card; such a column is never the margin's baseline",
                        "properties": {"file": {"type": "string"}, "sha256": {"type": ["string", "null"]}, "label": {"type": ["string", "null"]}}},
+             "label": {"type": ["string", "null"], "description": "The column header of a further configuration of the same engine (llama.cpp -lm mmap, make_info.py perf --baseline-label); never the margin's baseline"},
              "differs": {"type": "array", "items": {"type": "string"}, "description": "Server settings that differ from the main baseline's or that this backend could not run, with the reason, one line each (never silently changed)"}
             }
            },

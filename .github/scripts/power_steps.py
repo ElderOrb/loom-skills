@@ -21,7 +21,7 @@ def engine(step):
     if kind.startswith("gufo"):
         return "gufo"
     if kind.startswith("llama"):
-        return "llamacpp-vulkan" if "@vulkan" in kind else "llamacpp-rocm"
+        return ("llamacpp-vulkan" if "@vulkan" in kind else "llamacpp-rocm") + ("-mmap" if ".mmap" in kind else "")   # .mmap: its own column
     if kind in ("perf", "c4", "profile", "ab"):
         return "loom"
     return None

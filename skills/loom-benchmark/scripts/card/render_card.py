@@ -274,12 +274,15 @@ def no_draft_reason(repo):
 def column_name(b, x):
     """The column header of a further baseline engine: a llama.cpp backend by its backend, another engine by its label (its own model)."""
     bl = x["baseline"]
+    if bl.get("label"):   # a further configuration of the same engine (llama.cpp -lm mmap): never the margin's baseline
+        return bl["label"]
     if bl["name"] == "llama.cpp":
         return f"llama.cpp {b.capitalize()}"
     return (bl.get("model") or {}).get("label") or bl["name"]
 
 
-ENGINE_NAMES = {"loom": "Loom", "llamacpp-rocm": "llama.cpp ROCm", "llamacpp-vulkan": "llama.cpp Vulkan", "gufo": "Gufo"}
+ENGINE_NAMES = {"loom": "Loom", "llamacpp-rocm": "llama.cpp ROCm", "llamacpp-vulkan": "llama.cpp Vulkan", "llamacpp-rocm-mmap": "llama.cpp ROCm -lm mmap",
+                "llamacpp-vulkan-mmap": "llama.cpp Vulkan -lm mmap", "gufo": "Gufo"}
 
 
 def xsj_baseline_notes(engine, baseline):
@@ -775,6 +778,8 @@ def perf_section(L, info, facts, feats, d, g, here, ctx):
             continue
         L.append(f"- {xnames[b]}: measured {text(xs['date'])}; source: {src_text(src)}{provenance}."
                  + (f" Archive sha256 {short(xb['sha256'])}." if xb.get("sha256") else ""))
+        for u in (xb.get("differs") or []) if xb.get("label") else []:   # a further configuration (-lm mmap): what differs from the defaults
+            L.append(f"  - {u}")
     for sha in sorted(set(stale.values())):
         L.append(f"- {STALE} Measured on programs other than this repository's (sha256 {short(sha)}, this repository's "
                  f"{short(here)}): the value describes another build of the package until a session re-measures it.")
