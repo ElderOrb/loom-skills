@@ -92,7 +92,7 @@ config.def @flash_next.hc_down_schedule = 0 : index
 // combine/normalize launch so the down GEMV finds it in the cache (0 is off).
 config.def @flash_next.hc_decode_down = 3 : %value: index where [range(%value, 0, 10)]
 
-config.def @flash_next.hc_decode_up = 2 : %value: index where [range(%value, 0, 4)]
+config.def @flash_next.hc_decode_up = 2 : %value: index where [range(%value, 0, 4), multiple_of(%value, 2)]
 
 config.def @flash_next.hc_decode_combine = 1 : %value: index where [range(%value, 0, 1)]
 
