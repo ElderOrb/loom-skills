@@ -395,7 +395,8 @@ class GpuCoverageTests(unittest.TestCase):
             (job / "fun/ktest/cases_used.loom-test").write_text(
                 "check.case public @old_only {\n  kernel.launch @g_mv_old[%t](%t)\n  kernel.launch @test_copy_rows[%t](%t)\n}\n"
                 "check.case public @kept {\n  kernel.launch @g_same[%t](%t)\n}\n")
-            (job / "staging/pkg/program/llm.loom").write_text('kernel.def export("g_same") @g_same(%t: index) {\n')
+            (job / "staging/pkg/program/llm.loom").write_text("kernel.def export(\"g_mv_old\") @g_mv_old(%t: index) {\n"
+                                                               "command.def @run() {\n  kernel.launch @g_same[%t](%t)\n")
             self.assertEqual(uplift.replaced_kernel_cases(job), {"old_only"})
 
     def test_unsized_model_names_the_fix(self):
