@@ -13,12 +13,12 @@
  "choices": [
   {
    "when": {
-    "slug": ["unsloth-gemma-4-E2B-it-loom", "unsloth-gemma-4-E4B-it-loom"]
+    "slug": ["unsloth-gemma-4-E2B-it-loom", "unsloth-gemma-4-E4B-it-loom", "nvidia-NVIDIA-Nemotron-3.5-Bolt-E4B-4GB-loom"]
    },
    "set": {
     "prefill.fuse.post_norm_noh": false
    },
-   "evidence": "Both SDK 0.2 cards use g_post_add_norm_rs_live_lv (35 E2B launches and 42 E4B launches) and its f32 norm result. Preserve that path and its kernel checks on uplift."
+   "evidence": "Both SDK 0.2 cards use g_post_add_norm_rs_live_lv (35 E2B launches and 42 E4B launches) and its f32 norm result. Preserve that path and its kernel checks on uplift. The published SDK 0.3.0 Bolt-E4B card uses it too (uplift qualification 46921073148: its post_add_norm_rs_live / _lv cases pass on the card and were skipped on a _noh rebuild)."
   },
   {
    "when": {

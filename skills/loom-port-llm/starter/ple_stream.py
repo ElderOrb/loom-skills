@@ -277,7 +277,7 @@ def kernel_cases(cfg, cases, out, ks="", llm_text=None):
     m = re.search(r"%hid_bytes = index\.constant (\d+) : offset", llm_text or "")
     base = -(-t // 64) * 64 * (int(m.group(1)) if m else cfg["hidden"] * 4)
     stage = np.zeros(base + t * row, np.int8)
-    for s, v in enumerate(ids):
+    for s, v in enumerate(ids.tolist()):   # Python ints: id * row passes 2**31 on Bolt's Q8_0 table (262143 * 11424)
         stage[base + s * row:base + (s + 1) * row] = tab[v * row:(v + 1) * row]
     np.save(f"{out}/p_stage{ks}.npy", stage)
     old_ty, new_ty = f"tensor<{tab.size}xi8>", f"tensor<{stage.size}xi8>"
