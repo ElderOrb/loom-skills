@@ -267,7 +267,17 @@ fetch_card() {   # fetch_card REF -> sets CARD_DIR, CARD_BASE, CARD_REV: the car
   # directory left by an earlier job on this runner is reused only when it holds that commit
   bs=https://huggingface.co/$r/resolve/$rv; CARD_BASE=$bs; CARD_REV=$rv
   if [ "$rv" = main ] || [ "$(cat "$CARD_DIR/.fetched" 2>/dev/null)" != "$rv" ]; then
-    step "fetch $r"; rm -rf "$CARD_DIR"
+    step "fetch $r"; rm -rf "$CARD_DIR" "$WORK/fetch-cache" "$WORK/hf-home"   # a fetch-cache left by a job that stopped mid-fetch
+    # Card directories of earlier jobs stay on the runner for reuse; a big card (Flash-Next: 104 GB, fetched into a cache then
+    # copied = twice that while it installs) fails with ENOSPC behind them. Evict other cards, least recently fetched first,
+    # until FETCH_FREE_GB (default 240) are free.
+    need=$(( ${FETCH_FREE_GB:-240} * 1024 * 1024 ))
+    for old in $(ls -dtr "$WORK"/_card/*/ 2>/dev/null); do
+      [ "$(df -Pk "$WORK" | awk 'NR == 2 {print $4}')" -ge "$need" ] && break
+      case " ${CARDS_THIS_JOB:-} $CARD_DIR " in *" ${old%/} "*) continue;; esac   # never a card this job uses
+      { echo "evict ${old%/} (free $(df -Ph "$WORK" | awk 'NR == 2 {print $4}'))"; rm -rf "${old%/}"; }
+    done
+    df -Ph "$WORK" | awk 'NR == 2 {print "free before fetch: " $4}'
     # a card with several presets (the R9700's `<first>-r9700`) needs one named: install the first (the default), then add the others' blocks
     # to the installed model.json (same variant and programs, so they only name other execution settings): both can then be served
     curl -fsSL --retry 3 "$bs/model.json" -o "$out/model_card.json" || { echo "FAIL: no model.json in $r"; exit 1; }
@@ -289,6 +299,7 @@ EOF
     curl -fsSL --retry 3 "$bs/llm_config.json" -o "$CARD_DIR/llm_config.json" || exit 1
     rm -rf "$WORK/fetch-cache" "$WORK/hf-home"; echo "$rv" > "$CARD_DIR/.fetched"
   fi
+  CARDS_THIS_JOB="${CARDS_THIS_JOB:-} $CARD_DIR"
 }
 fetch_card "$repo_ref"; card=$CARD_DIR; base=$CARD_BASE
 echo "$repo@$CARD_REV" > "$out/card_revision.txt"   # the commit of the job's card this job fetched (a pinned REV resolved to the full sha)
