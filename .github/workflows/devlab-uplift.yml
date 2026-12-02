@@ -18,6 +18,9 @@ on:
       gufo_bundle_run:
         description: Run ID with gufo-bundle artifact for published logits evidence
         type: string
+      candidate_programs:
+        description: "Optional ORG/NAME@SHA: qualify these published programs, with the kit's program fixes, instead of a rebuild (a card whose generator is outside this repository)"
+        type: string
       publish:
         description: Publish a passing candidate or stage and file an issue on failure
         default: true
@@ -50,6 +53,7 @@ jobs:
           BASELINE_REVISION: ${{ inputs.baseline_revision }}
           CANDIDATE_SDK: ${{ inputs.candidate_sdk }}
           GUFO_RUN: ${{ inputs.gufo_bundle_run }}
+          CANDIDATE_PROGRAMS: ${{ inputs.candidate_programs }}
           HF_TOKEN: ${{ secrets.HF_LOOM_FACTORY }}
         run: |
           bash -n .github/scripts/devlab_uplift.sh
@@ -58,7 +62,7 @@ jobs:
           python3 fleet/uplift_eligibility.py "$MODEL_REPO"
           python3 fleet/uplift_qualify.py plan --repo "$MODEL_REPO" --revision "$BASELINE_REVISION" \
             --candidate-sdk "$CANDIDATE_SDK" --generator-revision "$GITHUB_SHA" \
-            --gufo-bundle-run "$GUFO_RUN" --output plan
+            --gufo-bundle-run "$GUFO_RUN" --candidate-programs "$CANDIDATE_PROGRAMS" --output plan
           python3 - <<'PY' >> "$GITHUB_OUTPUT"
           import json
           with open("plan/matrix.json", encoding="utf-8") as f:

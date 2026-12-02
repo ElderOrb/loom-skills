@@ -42,6 +42,8 @@
 # Variant V: {"name": "card"}                                    the card's own programs, as published
 #            {"name": "fun", "card": "loom-fun/<repo>"}              another card's published programs next to this job's card (a Strix
 #                                                                    A/B of the staging package against the loom-fun one: ab / perf / textmatch)
+#            {"name": "y", "card": "ORG/REPO@REV", "program_fixes": true}   those published programs with the kit's fixes of programs
+#                                                                    it cannot regenerate (starter/vt_pages.py; out/program_fixes_y.log)
 #            {"name": "x", "build": {"ENV": "1"}, "build_args": [...], "ref": "origin/main",
 #             "execution": {"draft_depth": 3}, "double": ["llm_verify:g_head_mv", "*:g_mv_q8_0"]}
 #            "context": N: the served context of a reduced-context model on the R9700 (execution context_capacity / pool_capacity N;
@@ -281,7 +283,8 @@ fetch_card() {   # fetch_card REF -> sets CARD_DIR, CARD_BASE, CARD_REV: the car
     # a card with several presets (the R9700's `<first>-r9700`) needs one named: install the first (the default), then add the others' blocks
     # to the installed model.json (same variant and programs, so they only name other execution settings): both can then be served
     curl -fsSL --retry 3 "$bs/model.json" -o "$out/model_card.json" || { echo "FAIL: no model.json in $r"; exit 1; }
-    pf=$(python3 -c "import json,sys; p=list(json.load(open(sys.argv[1]))['presets']); print('--preset=' + p[0] if len(p) > 1 else '')" "$out/model_card.json")
+    # a device preset with its own program set (model.json "programs", e.g. chat-r9700 -> program/rdna4/) is the one fetched on its device
+    pf=$(python3 -c "import json,sys; p=json.load(open(sys.argv[1]))['presets']; f=next(iter(p)); d=f+sys.argv[2]; print('--preset=' + (d if d in p and p[d].get('programs') != p[f].get('programs') else f) if len(p) > 1 else '')" "$out/model_card.json" "$RSUF")
     # LOCAL_HF_CACHE=1 (a dev machine, not a runner): the weights come from (and stay shared with) the user's own HF cache,
     # never a second download or copy of a multi-GB GGUF
     if [ "${LOCAL_HF_CACHE:-0}" = 1 ]; then hfh=${HF_HOME:-$HOME/.cache/huggingface}; mat=share; else hfh=$WORK/hf-home; mat=copy; fi
@@ -290,9 +293,8 @@ fetch_card() {   # fetch_card REF -> sets CARD_DIR, CARD_BASE, CARD_REV: the car
 import json, sys
 src, dst = json.load(open(sys.argv[1])), json.load(open(sys.argv[2]))
 for n, p in src["presets"].items():
-    if n not in dst["presets"]:
-        assert p["variant"] in dst["variants"] and p["programs"] in dst["programs"], f"preset {n} needs another variant or program set"
-        dst["presets"][n] = p
+    if n not in dst["presets"] and p["variant"] in dst["variants"] and p["programs"] in dst["programs"]:
+        dst["presets"][n] = p   # a preset of another program set is not installed (another device's)
 json.dump(dst, open(sys.argv[2], "w"), indent=1)
 print("presets:", list(dst["presets"]))
 EOF
@@ -471,6 +473,15 @@ EOF
       rm -rf "$pkg/program" && cp -rL "$vcard/program" "$pkg/program" || exit 1   # its own files: the card's stay as published (the baseline serves them)
       "$T" "$here/skills/loom-migrate/scripts/sdk030_proposal_counts.py" "$pkg" || { echo "FAIL: SDK 0.3.0 program migration of $v"; exit 1; }
     fi
+  fi
+  # "program_fixes": true (a card variant): the kit's fixes of published programs it cannot regenerate (starter/vt_pages.py)
+  if [ "$(qv "$v" "print(bool(v.get('program_fixes')) and 'build' not in v)")" = True ]; then
+    for f in "$pkg"/program/llm.loom "$pkg"/program/*/llm.loom; do
+      [ -f "$f" ] || continue
+      rm -f "$f.fix"; "$T" "${KIT[$v]}/vt_pages.py" "$f" "$f.fix" | sed "s|^|${f#"$pkg"/}: |" >> "$out/program_fixes_$v.log" || exit 1
+      mv "$f.fix" "$f"
+    done
+    cat "$out/program_fixes_$v.log"
   fi
   # ablation: every kernel.launch in PROGRAM matching REGEX ("PROGRAM:REGEX", PROGRAM * = any) runs twice
   "$T" - "$pkg/program/llm.loom" "$(qv "$v" "print(json.dumps(v.get('double') or []))")" <<'EOF'
@@ -993,9 +1004,18 @@ print('gufo', k, [x.get(k) for x in r if x.get(k)], 'median', round(st.median(v)
       renv=$("$T" -c "import json, sys; print(' '.join(f'{k}={x}' for k, x in ((json.load(open(sys.argv[1])).get('resolved') or {}).get('env') or {}).items() if x is not None))" "$D/$p1/pkg/llm_config.json" 2>/dev/null)
       # Test discovery resolves pkg/program relative to the config. Keep it within this variant.
       if [ ! -f "$D/$p1/cfg.json" ]; then cp "$D/cfg.json" "$D/$p1/cfg.json" || exit 1; fi
+      # A package whose presets select different program sets (model.json "programs": e.g. chat-r9700 -> program/rdna4/):
+      # the cases test the llm.loom of the preset this runner serves (a fixture package whose program/ is that set's directory)
+      kpkg=$D/$p1/pkg; kcfg=$D/$p1/cfg.json
+      klib=$("$T" -c "import json, sys, pathlib; m = json.load(open(sys.argv[1])); p = m['presets'][sys.argv[2] or next(iter(m['presets']))]; prov = p.get('programs'); libs = ((m.get('programs') or {}).get(prov) or {}).get('libraries') or [] if isinstance(prov, str) else []; libs = [l['path'] if isinstance(l, dict) else l for l in libs]; print(next((l for l in libs if pathlib.Path(l).name == 'llm.loom'), ''))" "$kpkg/model.json" "$(pkg_preset "$kpkg/model.json")") || klib=""
+      if [ -n "$klib" ] && [ "$klib" != program/llm.loom ] && [ -f "$kpkg/$klib" ]; then
+        kfx=$D/$p1/kt-fixture; rm -rf "$kfx"; mkdir -p "$kfx/pkg"; cp "$kcfg" "$kfx/cfg.json"
+        for f in "$kpkg"/*; do b=$(basename "$f"); if [ "$b" = program ]; then ln -s "$kpkg/$(dirname "$klib")" "$kfx/pkg/program"; else ln -s "$f" "$kfx/pkg/$b"; fi; done
+        echo "kernel tests of $klib (the preset this runner serves)"; kpkg=$kfx/pkg; kcfg=$kfx/cfg.json
+      fi
       ( cd "${KIT[$p1]}" && env $renv $kenv LLM_DRAFT="$("$T" -c "import json, sys; print(json.dumps(json.load(open(sys.argv[1])).get('draft')))" "$D/$p1/pkg/llm_config.json")" \
-          "$T" make_kernel_tests.py "$D/$p1/cfg.json" "$kt" ) > "$out/ktest_make_$p1.log" 2>&1 || { tail "$out/ktest_make_$p1.log"; res[$s]=ERROR; continue; }
-      "${KIT[$p1]}/run_kernel_tests.sh" "$D/$p1/pkg" "$kt" > "$out/ktest_$p1.log" 2>&1; rc=$?
+          "$T" make_kernel_tests.py "$kcfg" "$kt" ) > "$out/ktest_make_$p1.log" 2>&1 || { tail "$out/ktest_make_$p1.log"; res[$s]=ERROR; continue; }
+      "${KIT[$p1]}/run_kernel_tests.sh" "$kpkg" "$kt" > "$out/ktest_$p1.log" 2>&1; rc=$?
       mkdir -p "$out/ktest_err_$p1"; cp "$kt"/err*.txt "$out/ktest_err_$p1/" 2>/dev/null; [ -d "$kt/each" ] && cp "$kt"/each/*.err "$out/ktest_err_$p1/" 2>/dev/null   # loom-test diagnostics (a device fault's per-case runs)
       grep -v "^PASS" "$out/ktest_$p1.log" | tail -15
       tot=$(grep -oE "^[0-9]+/[0-9]+ passed" "$out/ktest_$p1.log" | tail -1)

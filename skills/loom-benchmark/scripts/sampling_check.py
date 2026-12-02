@@ -22,6 +22,19 @@ from bench_common import Package, llama_greedy
 PROMPT = "Pick a random fruit: apple, banana, cherry or grape. Answer with just the fruit name in lowercase."
 
 
+def default_temperature(pkg):
+    """The temperature the package's controller uses when a request sets none (program/**/control.loom), 0.0 when greedy
+    or not stated."""
+    import glob
+    import os
+    import re
+    for path in sorted(glob.glob(os.path.join(pkg, "program", "**", "control.loom"), recursive=True)):
+        m = re.search(r"(?m)^\s*%temperature = scalar\.constant ([-+0-9.eE]+) : f32$", open(path, encoding="utf-8").read())
+        if m:
+            return float(m.group(1))
+    return 0.0
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("pkg")
@@ -43,9 +56,17 @@ def main():
         return (m.get("reasoning_content") or "") + (m.get("content") or "")
 
     fails = 0
-    greedy = ask()
-    checks = [("temperature 0 == greedy", ask(temperature=0) == greedy),
-              ("top_k 1 == greedy", ask(temperature=1.0, top_k=1, seed=7) == greedy)]
+    default_t = default_temperature(a.pkg)
+    if default_t:
+        # The package samples a request without sampling fields (the model's recommended defaults, e.g. temperature 1.0,
+        # top_p 0.95, top_k 20 on the SDK 0.3.0 Qwen3.5-35B-A3B card): greedy is an explicit temperature 0.
+        print(f"note: the package's default temperature is {default_t}: greedy = an explicit temperature 0")
+        greedy = ask(temperature=0)
+        checks = [("temperature 0 reproduces", ask(temperature=0) == greedy)]
+    else:
+        greedy = ask()
+        checks = [("temperature 0 == greedy", ask(temperature=0) == greedy)]
+    checks.append(("top_k 1 == greedy", ask(temperature=1.0, top_k=1, seed=7) == greedy))
     same = [ask(temperature=1.0, seed=1234) for _ in range(2)]
     checks.append(("same seed reproduces", same[0] == same[1]))
     varied = {ask(temperature=1.5, seed=s) for s in range(12)}

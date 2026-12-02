@@ -81,6 +81,40 @@ class QualificationTests(unittest.TestCase):
         r9700_built = [v for v in job["variants"] if "build" in v]
         self.assertEqual(strix_built, r9700_built)
 
+    def test_published_candidate_programs_replace_the_rebuild(self):
+        fixture = ROOT / "skills/loom-benchmark/scripts/card/test/r9700/pkg"
+        model, cfg, lock = [uplift.load(fixture / f) for f in ("model.json", "llm_config.json", "model.json.lock")]
+        ref = "loom-fun-staging/unlisted@" + "c" * 40
+        request = {"device": "radeon-r9700", "baseline_repo": "loom-fun/unlisted", "baseline_revision": "a" * 40,
+                   "candidate_sdk_selector": "0.3.0", "candidate_programs": ref}
+        info = {"devices": {"radeon-r9700": {"memory_bytes": 23_000_000_000}}}
+        [job] = uplift.job_document(request, model, cfg, info, lock)["jobs"]
+        variants = {v["name"]: v for v in job["variants"]}
+        for name in ("staging", "stagingnd"):
+            self.assertNotIn("build", variants[name])
+            self.assertNotIn("build_args", variants[name])
+            self.assertEqual((variants[name]["card"], variants[name]["program_fixes"], variants[name]["sdk"]), (ref, True, "0.3.0"))
+            self.assertEqual(variants[name]["preset_execution"][request["preset"]], request["baseline_execution"])
+        self.assertNotIn("program_fixes", variants["fun"])
+        args = type("A", (), {"repo": "loom-fun/unlisted", "revision": "a" * 40, "generator_revision": "b" * 40,
+                              "candidate_sdk": "0.3.0", "candidate_programs": "loom-fun-staging/other@" + "c" * 40})
+        with self.assertRaisesRegex(ValueError, "candidate programs"):
+            uplift.model_request(args)
+
+    def test_missing_fit_row_uses_only_a_published_budget_within_the_device(self):
+        fixture = ROOT / "skills/loom-benchmark/scripts/card/test/r9700/pkg"
+        model, cfg, lock = [uplift.load(fixture / f) for f in ("model.json", "llm_config.json", "model.json.lock")]
+        request = {"device": "radeon-r9700", "baseline_repo": "loom-fun/unlisted", "baseline_revision": "a" * 40,
+                   "candidate_sdk_selector": "0.3.0"}
+        view = {"memory_bytes": 23_000_000_000}
+        info = {"devices": {"radeon-r9700": view}}
+        [job] = uplift.job_document(request, model, cfg, info, lock)["jobs"]
+        self.assertEqual(job["memory_bytes_r9700"], view["memory_bytes"])
+        self.assertEqual(request["baseline_execution"], model["presets"][request["preset"]]["execution"])
+        view["memory_bytes"] = 50_000_000_000
+        with self.assertRaisesRegex(ValueError, "no radeon-r9700 fit row"):
+            uplift.job_document(request, model, cfg, info, lock)
+
     def test_comparison_requires_complete_same_runner_measurements(self):
         request = {"expected_gates": ["compare", "golden"], "historical_passing_gates": ["compare"],
                    "expected_metrics": ["decode", "prefill_1k", "prefill_2k"], "expected_acceptance": [],
@@ -389,6 +423,22 @@ class GpuCoverageTests(unittest.TestCase):
     def test_acceptance_floor_leaves_tiny_acceptance_to_the_throughput_gate(self):
         # Below 0.03 no acceptance drop is a regression; decode throughput still gates a drafter that stops working.
         self.assertEqual(uplift.metric_row(0.025, 0.0, acceptance=True)["status"], "pass")
+        # A candidate that proposes nothing there (its drafter stops past its context limit) loses no acceptance either.
+        self.assertEqual(uplift.metric_row(0.0, None, acceptance=True)["status"], "pass")
+        self.assertEqual(uplift.metric_row(0.4, None, acceptance=True)["status"], "missing")
+        self.assertEqual(uplift.metric_row(0.0, None, acceptance=True, floor=False)["status"], "missing")
+
+    def test_published_candidate_drops_only_cases_of_kernels_it_replaced(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            job = Path(tmp)
+            (job / "fun/ktest").mkdir(parents=True)
+            (job / "staging/pkg/program/rdna4").mkdir(parents=True)
+            (job / "fun/ktest/cases_used.loom-test").write_text(
+                "check.case public @old_only {\n  kernel.launch @g_mv_old[%t](%t)\n  kernel.launch @test_copy_rows[%t](%t)\n}\n"
+                "check.case public @kept {\n  kernel.launch @g_same[%t](%t)\n}\n")
+            (job / "staging/pkg/program/llm.loom").write_text("kernel.def export(\"g_mv_old\") @g_mv_old(%t: index) {\n"
+                                                               "command.def @run() {\n  kernel.launch @g_same[%t](%t)\n")
+            self.assertEqual(uplift.replaced_kernel_cases(job), {"old_only"})
 
     def test_unsized_model_names_the_fix(self):
         with self.assertRaisesRegex(ValueError, "fit.py --device radeon-r9700 other-loom"):
