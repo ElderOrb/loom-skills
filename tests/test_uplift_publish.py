@@ -271,7 +271,13 @@ class IssueTests(unittest.TestCase):
         self.assertEqual(receipt["state"], "closed")
 
 
+try:
+    import huggingface_hub  # noqa: F401
+except ImportError:
+    huggingface_hub = None
 
+
+@unittest.skipUnless(huggingface_hub, "huggingface_hub not installed (the publish job installs it)")
 class PriorTagTests(unittest.TestCase):
     """An existing prior-SDK tag on an earlier same-SDK commit of the baseline's history is accepted."""
 
@@ -283,15 +289,30 @@ class PriorTagTests(unittest.TestCase):
             list_repo_commits=lambda repo, revision: [SimpleNamespace(commit_id=c) for c in history],
             create_tag=lambda *a, **k: None)
 
-    def run_tag(self, api, sdk_at):
-        from unittest.mock import patch
+    def run_tag(self, api, sdk_at, files=("llm_config.json",)):
+        from huggingface_hub.errors import EntryNotFoundError
         record = {"baseline_repo": "loom-fun/m", "baseline_revision": "b" * 40, "baseline_sdk": "0.2.0"}
-        with patch.object(publish, "read_remote", lambda api, repo, name, rev: {"sdk": {"hrx_loom": sdk_at}}):
+
+        def read(api, repo, name, rev):
+            if name not in files:
+                raise EntryNotFoundError(name)
+            return {"sdk": {"hrx_loom": sdk_at}} if sdk_at else {}
+        with patch.object(publish, "read_remote", read):
             return publish.ensure_tag(api, record, create=True)
 
     def test_tag_on_an_earlier_same_sdk_commit_is_kept(self):
         api = self.api("a" * 40, ["b" * 40, "a" * 40], "0.2.0")
         self.assertEqual(self.run_tag(api, "0.2.0"), "v0.2.0")
+
+    def test_catalog_package_and_pinless_config_are_read_like_the_baseline(self):
+        api = self.api("a" * 40, ["b" * 40, "a" * 40], "0.2.0")
+        self.assertEqual(self.run_tag(api, "0.2.0", files=("catalog.json",)), "v0.2.0")
+        with patch.object(publish.sdk_pin, "DEFAULT_PIN", {"hrx_loom": "0.2.0"}):
+            self.assertEqual(self.run_tag(api, None), "v0.2.0")
+
+    def test_tag_without_a_package_config_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "points to"):
+            self.run_tag(self.api("a" * 40, ["b" * 40, "a" * 40], "0.2.0"), "0.2.0", files=())
 
     def test_tag_outside_the_history_or_on_another_sdk_is_refused(self):
         with self.assertRaisesRegex(ValueError, "points to"):
