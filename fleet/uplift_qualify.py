@@ -47,6 +47,8 @@ THRESHOLD = 10
 # gate's own acceptance has no throughput row behind it and keeps the plain relative threshold.
 ACCEPTANCE_FLOOR = Decimal("0.03")
 JOB = "sdk-uplift"
+# Architectures a starter family generator builds (skills/loom-port-llm/starter/qwen4exp/gen_qwen4exp.py): their catalog cards regenerate.
+FAMILY_GENERATORS = frozenset({"qwen4exp"})
 DEVICES = ("strix-halo", "radeon-r9700")
 CARD_FILES = {"README.md", "info.json", "REPORT.md", ".gitattributes", "uplift.json"}
 CORE_GATES = {"compile", "golden", "compare", "sampling", "consistency", "context_admit", "functional:chat", "kernel_tests"}
@@ -448,6 +450,8 @@ def compare(request, out):
             if row["new"] == "skip" and key not in request["expected_gates"]:
                 row["status"] = "skip"
     for key in request["expected_gates"]:
+        if key == "kernel_tests" and request.get("baseline_catalog") and old.get(key) == "skip" and new.get(key) is not None:
+            continue   # a catalog baseline has no kernel tests to compare: the candidate's own result decides (gate_row)
         if (baseline and old.get(key) in {None, "skip"}) or new.get(key) is None:
             gates[key]["status"] = "missing"
     for key in request["historical_passing_gates"]:
@@ -522,8 +526,17 @@ def stage_package(local, out, baseline_model, baseline_lock, candidate_install, 
             path.write_bytes(normalize_program(filename.decode("utf-8")).encode("utf-8") + ending + lf + body)
     locked = {entry["origin"]: entry for entry in baseline_lock["files"]}
     tokenizer = out / "tokenizer.json"
-    locked["tokenizer.json"].update(size=tokenizer.stat().st_size,
-                                    sha256=hashlib.sha256(tokenizer.read_bytes()).hexdigest())
+    size, digest = tokenizer.stat().st_size, hashlib.sha256(tokenizer.read_bytes()).hexdigest()
+    if "tokenizer.json" in locked:   # a package-local tokenizer: the lock follows the candidate's file
+        locked["tokenizer.json"].update(size=size, sha256=digest)
+    else:   # an asset origin (a catalog card's "@checkpoint/tokenizer.json"): fetched from the source, so it must not change
+        origins = [o for o in locked if o.rsplit("/", 1)[-1] == "tokenizer.json"]
+        if len(origins) != 1:
+            raise ValueError(f"the pinned card's lock has no single tokenizer entry ({origins})")
+        origin = origins[0]
+        entry = locked[origin]
+        if (entry.get("sha256"), entry.get("size")) != (digest, size):
+            raise ValueError(f"candidate tokenizer differs from the locked asset {origin}")
     write(out / "model.json", model, sort_keys=False)
     write(out / "llm_config.json", cfg)
     write(out / "model.json.lock", baseline_lock)
@@ -591,8 +604,13 @@ def read_baseline(request):
     pin = cfg.get("sdk") or dict(sdk_pin.DEFAULT_PIN)
     request.update(baseline_sdk=pin["hrx_loom"], baseline_sdk_selector=sdk_pin.which(pin))
     model = pinned_card(repo, revision, "model.json")
-    if cfg.get("catalog") or not model.get("presets"):
+    # A catalog card regenerates only when a starter family generator builds its architecture (qwen4exp): the candidate is then
+    # build.py's package from this config, as for any generated card.
+    if (cfg.get("catalog") and cfg.get("arch") not in FAMILY_GENERATORS) or not model.get("presets"):
         raise ValueError("the pinned catalog package has no compatible LLM regeneration path")
+    # a hand-written catalog baseline has no generated kernel tests (ktest SKIP): the regenerated candidate's own kernel tests
+    # are then the evidence (compare)
+    request["baseline_catalog"] = bool(cfg.get("catalog"))
     info = pinned_card(repo, revision, "info.json")
     lock = pinned_card(repo, revision, "model.json.lock")
     return cfg, pin, model, info, lock
