@@ -1481,7 +1481,7 @@ def main(argv=None):
     p.add_argument("--baseline-name", default="llama.cpp")
     p.add_argument("--baseline-version", help="the baseline build, e.g. llamacpp-rocm/b1355 (a bare bNNNN tag is expanded)")
     p.add_argument("--backend", default="rocm", help="the llama.cpp backend measured: rocm (the card's baseline, with Loom) "
-                   "or another (vulkan): a baseline-only session recorded under performance.baselines.BACKEND")
+                   "or another (vulkan; rocm-mmap / vulkan-mmap with --baseline-label for a -lm mmap column): a baseline-only session recorded under performance.baselines.BACKEND")
     p.add_argument("--baseline-sha256", help="sha256 of the baseline release archive (--backend other than rocm)")
     p.add_argument("--power-mode", help="local sessions only: the platform power mode the job ran at (a key of the device preset's "
                    "power_modes, e.g. 123w for a Strix Halo in BIOS performance mode); every engine of the table measured in that job")

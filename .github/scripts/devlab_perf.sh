@@ -79,7 +79,7 @@
 #          llamac4[:M]          c4_steady.py on llama.cpp
 #          (llama[@vulkan|@rocm], llamac4[@vulkan|@rocm]: the same with the Vulkan build; files perf_llamacpp-vulkan_nN.jsonl. Modifiers
 #          after @backend pick the server configuration, e.g. llama@vulkan.np1:2 : .np1 one slot (Vulkan 36864 tokens, ROCm 65536;
-#          no 4-stream step), .perslot (Vulkan) 4 slots of 36864, .mmap adds -lm mmap (a memory-matched column for a model whose
+#          no 4-stream step), .perslot (Vulkan) 4 slots of 36864, .mmap adds -lm mmap (a memory-matched column, with make_info.py perf --baseline-label, for a model whose
 #          per-layer embedding table llama.cpp otherwise copies into RAM: make_info.py perf --backend rocm-mmap); files perf_llamacpp-vulkan.np1_nN.jsonl)
 #          textmatch:V          text_match.py: first 50 tokens of perf.py's prompts on V, then on llama.cpp
 #          consistency:V:N      consistency.py N times (NOT DETERMINISTIC / concurrent mismatch counts)
