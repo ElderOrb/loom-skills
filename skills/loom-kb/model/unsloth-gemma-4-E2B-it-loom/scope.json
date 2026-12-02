@@ -58,6 +58,12 @@
     "exec.prefill_capacity": 2048
    },
    "evidence": "exp-e2b-opt round 2a runs 46753453077 / 46753455735 (Strix Halo, same job, prefill chunk 2048 vs 1024): prefill 1k +13/+7 %, 2k tie, 8k ~tie, 16k +2/+3 %, 32k +4/+5 %, decode tie."
+  },
+  {
+   "set": {
+    "memory.ple_stream": false
+   },
+   "evidence": "Overrides the gemma4 family rule (memory.ple_stream on for E-models). PR #1785, uplift qualification 46912115386: E2B is fast enough that the per-epoch row read (serial, before the target stage) shows. R9700 prefill_1k -14.2 %, prefill_2k -17.2 % (rows cross PCIe; fails), prefill_8k -9.2 %, decode -3.4 %; Strix decode_32k -3.7 %, streams4 -5.6 %. Overlapping the read with the embedding and layer 0 is the lever that would bring it in."
   }
  ]
 }
