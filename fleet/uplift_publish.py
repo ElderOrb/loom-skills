@@ -300,13 +300,22 @@ def candidate_roofline(out, record, gpu, evidence):
     if (files["cfg"].get("source") or {}).get("kind") != "safetensors":
         fleet = Path(__file__).parent
         slug = record["baseline_repo"].split("/")[1]
-        manifest = card_lib.load_json(fleet / "manifest.json")["models"][slug]["files"]
+        models = card_lib.load_json(fleet / "manifest.json")["models"]
+        manifest = (models.get(slug) or {}).get("files")
         for part in split_parts(ck["file"]):
             name = PurePosixPath(part).name
+            header = out.parent / name
+            if manifest is None:
+                # A carried model (fleet/carried.json) has no fleet header dump: read the header of the pinned
+                # checkpoint revision from the Hub (range requests, no weights downloaded).
+                if not header.exists():
+                    blobs = out.parent / "header-blobs"
+                    url = f"https://huggingface.co/{ck['repo']}/resolve/{ck['revision']}/{part}"
+                    gguf_stub.write_stub(gguf_stub.dump(url, blobs=str(blobs)), header, blobs=str(blobs))
+                continue
             entry = manifest[name]
             if (entry["repo"], entry["revision"], entry["path"]) != (ck["repo"], ck["revision"], part):
                 raise ValueError(f"checkpoint header differs from the qualified revision: {name}")
-            header = out.parent / name
             if not header.exists():
                 gguf_stub.write_stub(gguf_stub.load(fleet / entry["dump"]), header)
         args.extend(["--gguf", out.parent / PurePosixPath(ck["file"]).name])
