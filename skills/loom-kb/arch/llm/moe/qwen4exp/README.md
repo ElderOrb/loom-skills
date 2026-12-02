@@ -24,3 +24,33 @@ Math (llama.cpp `src/models/qwen4exp.cpp`; traps a reimplementation gets wrong):
 - MoE: 512 experts top-10 (softmax, normalised), shared expert with a sigmoid gate; routed down Q5_1 (Q8_0 on 5 layers),
   gate/up Q4_K (Q5_K on layer 2). MTP: one QSA + MoE block with its own mixers, `eh_proj` per stream on
   [enorm(e); hnorm(h_s)] (hnorm is 10240-wide), its own head mixer.
+
+## Optimization lane (Strix Halo, DevLab, Dec 2026)
+
+Each lever ends with a stop reason. Everything kept is bit-identical: the greedy text matched the base on every A/B. The kept levers are template defaults with config switches (`program/config.loom`; `0` restores the base kernels).
+
+Kept (combined vs the generator base: AR decode +3.8 %, MTP decode +3.7 %, pp1k +2.6 %, pp2k +7.3 %, plus the decode-HC and prefill-HC-scaled steps):
+
+- BF16 router and GDN alpha/beta, packed in place at load. Every value is BF16-exact in the GGUF, and the build checks that. MTP decode +1.3 %.
+- Prefill HC down GEMM over full K with 64x320 tiles for passes above 2048 rows (`hc_down_schedule` 0). The input is read once instead of 5x. pp2k +4.2 %.
+- Two-stage sampler (243 chunk extrema, then the selection tail). AR decode +1.8 %.
+- Lane-resident routed-expert prefill kernels (`expert_prefill` 2). Prefill and decode use 128-row records, the only matrix schedule. Effect is small (down Q5_1 -6 %).
+- Decode HC bandwidth: pipelined down/inject, wide up/mix, ten-wave combine, 1 MiB MALL prefetch of the down weight (`hc_decode_*`, `hc_prefetch_bytes`). AR +1.5 %.
+- Prefill HC scaled route: the combine publishes an F32 inverse RMS and the matrix GEMMs rebuild the normalized operand (`hc_prefill_scaled` 1). pp2k +1.4 %, pp1k +0.9 %.
+- Draft depth 3. Depth 5 ties; 7 and 15 are slower.
+
+Stopped:
+
+| Lever | Stop reason |
+|---|---|
+| Combine fused into decode down/inject (2 launches per mixer) | AR flat, MTP -0.7 %. Launch count is not the bound. |
+| Wider int8 / BF16 hi-lo prefill HC down routes | pp1k +0 %, MTP decode -2.9 %. The shared kernel's LDS/VGPR growth costs decode. |
+| `hc_up_raster` 1 | Worse than raster 0 (pp2k 1507-1536 vs 1568). |
+| Decode expert GEMV more loads in flight, 4 rows/wave down | Within noise (+0.6/+0.7 %). The gate/up 16-to-12-wave occupancy drop cost -1.5 % with everything combined. |
+| Dense prefill 128x256 panels + z fused into GDN projection | Priced < 1 % (dense GEMMs at 74-80 % of the WMMA rate); measured -1 % / +0.2 %. |
+| Expert prefill design 3 (K128 windows, double-buffered down) | Ties design 2 (0.218 vs 0.219 ms/token). |
+| Expert prefill design 4 (two weight windows in flight, cross-tile prefetch) | Hangs on the GPU (kernel tests time out at 900 s; serving stalls). |
+
+Open gaps vs gufo (pp2048 split, ms/token): experts 0.287 vs 0.189. A pp2k pass touches all 512 experts on every layer, 77 GB of weights, which floors it at 0.152 ms/token at 230 GB/s; we stream at about 160 GB/s, gufo at about 199. HC is 0.104 vs 0.065 (the down GEMM runs 1 workgroup per CU, LDS-bound). AR decode is 28.9 vs about 32: dense projections, experts, head and GDN run at 186-233 GB/s; the HC mixers and launch gaps make up the rest.
+
+DevLab measurement: on some Strix hosts the drafted and AR perf sessions stall (6-25 tok/s), and the published 0.2.0 card stalls the same way. Those stalls coincide with loadavg 13-20 and IO pressure 55-80 while the NVMe sits idle. A same-prompt check (`ab_decode.py`) or another host resolves it. `--parameter_mode=direct` is refused: PLE rows are 90 B and HAL file transfers need 512/512/512 alignment.
