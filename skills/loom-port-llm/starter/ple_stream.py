@@ -19,6 +19,7 @@ import re
 import sys
 from pathlib import Path
 
+TABLE_AT = 1688     # control state: [1688, 1944) request stage per packing shape (i16)
 CONTROL_AT = 1676   # control state: [1664, 1676) draft view; then first request stage, checkpoint source, request root
 
 
@@ -132,17 +133,19 @@ def patch_prepare(prep):
                 '// "llm_ple_requests"\nglobal.rodata.def @ple_root = bytes("' + b"llm_ple_requests".hex() + '")\n',
                 "prepare imports")
     old = "  %smaller = scalar.cmpi ult, %maximum, %prefill : i64\n"
-    new = f'''  // PLE_STREAM: one request stage per packing shape (declared last: stage = first + shape), the request root
+    new = f'''  // PLE_STREAM: one request stage per packing shape (its stage id in the i16 table at TABLE_AT), the request root
   // (u64 count, then 64-byte records from byte 64), and the checkpoint source for parameters.file.
   %ple_root = global.load @ple_root : buffer
+  %ple_table_at = index.constant {TABLE_AT} : offset
+  %ple_stages = buffer.view %state[%ple_table_at] : buffer -> view<128xi16>
   %ple_first = scf.for %i = [%c0 to %count step %c1](%pf = %c0_i32 : i32) -> (i32) {{
     %tokens = view.load %shape_view[%i, 0] : view<[%count]x2xi64> -> i64
     %tag = index.cast %i : index to i64
     %rstage = func.call @stage(%ple_root, %tag) : (buffer, i64) -> (i32)
     func.call @config_i64(%rstage, %tokens_key, %tokens) : (i32, buffer, i64)
-    %is_first = index.cmp eq, %i, %c0 : index
-    %pf_next = scf.select %is_first, %rstage, %pf : i32
-    scf.yield %pf_next : i32
+    %rstage16 = scalar.trunci %rstage : i32 to i16
+    view.store %rstage16, %ple_stages[%i] : i16, view<128xi16>
+    scf.yield %pf : i32
   }}
   %ple_record = scalar.constant 64 : i64
   %ple_records = scalar.muli %maximum, %ple_record : i64
@@ -192,7 +195,10 @@ def patch_control(control):
   %ple_first = view.load %ple_view[0] : view<3xi32> -> i32
   %ple_source = view.load %ple_view[1] : view<3xi32> -> i32
   %ple_ordinal = view.load %ple_view[2] : view<3xi32> -> i32
-  %ple_stage = scalar.addi %ple_first, %bounded_shape : i32
+  %ple_table_at = index.constant {TABLE_AT} : offset
+  %ple_stages = buffer.view %control_state[%ple_table_at] : buffer -> view<128xi16>
+  %ple_stage16 = view.load %ple_stages[%shape_index] : view<128xi16> -> i16
+  %ple_stage = scalar.extui %ple_stage16 : i16 to i32
   %ple_requests = func.call @ple_request_storage(%ple_ordinal) : (i32) -> (ref<@HalBuffer>)
   %ple_req = ref.borrow %ple_requests : ref<@HalBuffer> -> ptr<@HalBuffer>
   %ple_work = func.call @execute_3(%ple_stage, %metadata, %tokens, %ple_req) : (i32, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>) -> (i64)

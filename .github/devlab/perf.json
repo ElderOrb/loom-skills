@@ -36,36 +36,6 @@
    ]
   },
   {
-   "name": "ple-e4b",
-   "card": "loom-fun/unsloth-gemma-4-E4B-it-loom",
-   "kit": "gemma4",
-   "variants": [
-    {
-     "name": "base",
-     "build": {}
-    },
-    {
-     "name": "ple",
-     "build": {
-      "PLE_STREAM": "1"
-     }
-    }
-   ],
-   "steps": [
-    "func:ple",
-    "func:base",
-    "perf:base:1",
-    "perf:ple:1",
-    "perf:ple:1",
-    "perf:base:1",
-    "perf:base:1:long",
-    "perf:ple:1:long",
-    "coldcapacity:base",
-    "coldcapacity:ple",
-    "gates:ple:dev"
-   ]
-  },
-  {
    "name": "ple-bolt",
    "card": "loom-fun/nvidia-NVIDIA-Nemotron-3.5-Bolt-E4B-4GB-loom",
    "kit": "gemma4",
