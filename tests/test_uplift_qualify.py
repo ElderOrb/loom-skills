@@ -382,6 +382,21 @@ class GpuCoverageTests(unittest.TestCase):
     def test_acceptance_floor_leaves_tiny_acceptance_to_the_throughput_gate(self):
         # Below 0.03 no acceptance drop is a regression; decode throughput still gates a drafter that stops working.
         self.assertEqual(uplift.metric_row(0.025, 0.0, acceptance=True)["status"], "pass")
+        # A candidate that proposes nothing there (its drafter stops past its context limit) loses no acceptance either.
+        self.assertEqual(uplift.metric_row(0.0, None, acceptance=True)["status"], "pass")
+        self.assertEqual(uplift.metric_row(0.4, None, acceptance=True)["status"], "missing")
+        self.assertEqual(uplift.metric_row(0.0, None, acceptance=True, floor=False)["status"], "missing")
+
+    def test_published_candidate_drops_only_cases_of_kernels_it_replaced(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            job = Path(tmp)
+            (job / "fun/ktest").mkdir(parents=True)
+            (job / "staging/pkg/program/rdna4").mkdir(parents=True)
+            (job / "fun/ktest/cases_used.loom-test").write_text(
+                "check.case public @old_only {\n  kernel.launch @g_mv_old[%t](%t)\n  kernel.launch @test_copy_rows[%t](%t)\n}\n"
+                "check.case public @kept {\n  kernel.launch @g_same[%t](%t)\n}\n")
+            (job / "staging/pkg/program/llm.loom").write_text('kernel.def export("g_same") @g_same(%t: index) {\n')
+            self.assertEqual(uplift.replaced_kernel_cases(job), {"old_only"})
 
     def test_unsized_model_names_the_fix(self):
         with self.assertRaisesRegex(ValueError, "fit.py --device radeon-r9700 other-loom"):
