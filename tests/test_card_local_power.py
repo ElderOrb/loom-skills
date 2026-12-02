@@ -102,6 +102,28 @@ class LocalPowerCard(unittest.TestCase):
         self.assertIn("drafting: DFlash2, not MTP", text)
         self.assertEqual(render_card.local_power_gpus(info(), ["strix-halo"]), ["strix-halo"])
 
+    def test_render_labelled_configuration(self):
+        """llama.cpp -lm mmap on two backends: one column (the faster backend), outside the best llama.cpp margin; the
+        table names the power limit."""
+        card = info()
+        perf = card["devices"]["strix-halo"]["performance"]
+        label = "llama.cpp -lm mmap (file-backed per-layer embedding table)"
+        for b, v in (("rocm-mmap", 200.0), ("vulkan-mmap", 220.0)):
+            perf["baselines"][b] = {"baseline": {"name": "llama.cpp", "version": "b1", "args": "-lm mmap", "label": label,
+                                                 "differs": ["memory: 0.9 GiB anon RSS"]},
+                                    "session": {"source": "local-q38-123w-2", "date": "2026-11-20", "runs": {"decode_prefill": 3, "streams4": 0},
+                                                "metrics": {"prefill_8k": {"baseline": v}}}}
+        lines = []
+        feats = {"context": {"value": {"native": 262144}}, "speculative_decoding": {"status": "no"}}
+        render_card.perf_section(lines, card, {"kind": "chat", "drafter": None, "spec": None}, feats, None, "strix-halo", "a" * 64, 262144)
+        text = "\n".join(lines)
+        self.assertIn("Strix Halo at the 123 W power limit (DevLab Strix Halo runners are 85 W):", text)
+        self.assertIn(f"| metric | Loom | margin vs best llama.cpp | Loom % of roofline | margin vs {label} | margin vs Gufo (UD-Q4_K_XL) |", text)
+        self.assertIn("| prefill tok/s, 8k document | 660.0 | +120 % | — | +200 % | -27 % |", text)
+        self.assertIn(f"- {label}, ROCm: measured", text)
+        self.assertIn(f"- {label}, Vulkan: measured", text)
+        self.assertIn("  - memory: 0.9 GiB anon RSS", text)
+
     def test_render_same_gguf(self):
         lines = []
         feats = {"context": {"value": {"native": 262144}}, "speculative_decoding": {"status": "no"}}
