@@ -1,47 +1,99 @@
 {
- "_comment": "R9700 per-model measurement (r9700_jobs.py): one job per model on one R9700 runner; loom-fun-staging card, llama.cpp ROCm b1375 + Vulkan b12211 with the matched drafting, reduced-context models served at served_context. Does not fit: none",
- "runner": "r9700",
+ "_comment": "PLE streaming A/B (ple_stream.py, PLE_STREAM=1): Gemma-4 E2B/E4B and Nemotron-Bolt-E4B rebuilt from this branch with and without per-layer-embedding rows read from the checkpoint per epoch (parameters.file + read_indirect, hrx-loom 0.3.0). Same runner per model: ABBA perf, cold memory, dev gates on the streamed build.",
+ "runner": "strix",
  "memory_bytes": 34000000000,
  "llama_spec": "matched",
+ "llamacpp": "b1375",
  "jobs": [
   {
-   "name": "unsloth-qwen3-0-6b-loom",
-   "card": "loom-fun/unsloth-Qwen3-0.6B-loom",
-   "kit": null,
-   "llamacpp": "b1375",
-   "llamacpp_vulkan": "b12211",
-   "memory_bytes_r9700": 17000000000,
+   "name": "ple-e2b",
+   "card": "loom-fun/unsloth-gemma-4-E2B-it-loom",
+   "kit": "gemma4",
    "variants": [
     {
-     "name": "card",
+     "name": "base",
      "build": {}
     },
     {
-     "name": "nodraft",
-     "build": {},
-     "execution": {
-      "draft_depth": 0
+     "name": "ple",
+     "build": {
+      "PLE_STREAM": "1"
      }
     }
    ],
    "steps": [
-    "func:card",
-    "ktest:card",
-    "gates:card:dev",
-    "perf:card:3",
-    "perf:card:3:long",
-    "c4:nodraft",
-    "llama@rocm.np1:3",
-    "llama@rocm.np1:3:long",
-    "llamac4@rocm.nodraft",
-    "llama@vulkan.np1:3",
-    "llama@vulkan.np1:3:long",
-    "llamac4@vulkan.perslot.nodraft"
+    "func:ple",
+    "func:base",
+    "perf:base:1",
+    "perf:ple:1",
+    "perf:ple:1",
+    "perf:base:1",
+    "perf:base:1:long",
+    "perf:ple:1:long",
+    "coldcapacity:base",
+    "coldcapacity:ple",
+    "gates:ple:dev"
+   ]
+  },
+  {
+   "name": "ple-e4b",
+   "card": "loom-fun/unsloth-gemma-4-E4B-it-loom",
+   "kit": "gemma4",
+   "variants": [
+    {
+     "name": "base",
+     "build": {}
+    },
+    {
+     "name": "ple",
+     "build": {
+      "PLE_STREAM": "1"
+     }
+    }
+   ],
+   "steps": [
+    "func:ple",
+    "func:base",
+    "perf:base:1",
+    "perf:ple:1",
+    "perf:ple:1",
+    "perf:base:1",
+    "perf:base:1:long",
+    "perf:ple:1:long",
+    "coldcapacity:base",
+    "coldcapacity:ple",
+    "gates:ple:dev"
+   ]
+  },
+  {
+   "name": "ple-bolt",
+   "card": "loom-fun/nvidia-NVIDIA-Nemotron-3.5-Bolt-E4B-4GB-loom",
+   "kit": "gemma4",
+   "variants": [
+    {
+     "name": "base",
+     "build": {}
+    },
+    {
+     "name": "ple",
+     "build": {
+      "PLE_STREAM": "1"
+     }
+    }
+   ],
+   "steps": [
+    "func:ple",
+    "func:base",
+    "perf:base:1",
+    "perf:ple:1",
+    "perf:ple:1",
+    "perf:base:1",
+    "perf:base:1:long",
+    "perf:ple:1:long",
+    "coldcapacity:base",
+    "coldcapacity:ple",
+    "gates:ple:dev"
    ]
   }
- ],
- "card": "loom-fun/unsloth-Qwen3-0.6B-loom",
- "kit": null,
- "llamacpp": "b1375",
- "llamacpp_vulkan": "b12211"
+ ]
 }
