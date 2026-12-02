@@ -151,6 +151,7 @@ repo_ref=$(q "print(j.get('card') or e['card'])"); repo=${repo_ref%@*}; mem=$(q 
 kit=$(q "print((j['kit'] if 'kit' in j else e.get('kit')) or '-')"); tag=$(q "print(j.get('llamacpp') or e.get('llamacpp') or '-')"); variants=$(q "print(' '.join(v['name'] for v in j['variants']))")
 steps=$(q "print(' '.join(j['steps']))")
 uplift=$(q "print(int(j.get('uplift') is True))")
+carried=$(q "print(int(j.get('carried') is True))")   # an uplift of a package from a kit not in this repo (fleet/carried.json)
 vtag=$(q "print(j.get('llamacpp_vulkan') or e.get('llamacpp_vulkan') or '-')")
 vkv=$(q "print(j.get('vulkan_kv') or e.get('vulkan_kv') or 'auto')")
 lkv=$(q "print(j.get('llama_kv_rocm') or '')")   # ROCm llama.cpp KV pool tokens when 65536 does not fit the GPU (r9700_jobs.py sets it)
@@ -451,6 +452,14 @@ for k in ("draft", "drafter", "assistant"):
         c[k]["gguf"] = par(c[k]["gguf"])
 json.dump(c, open(os.path.join(pkg, "llm_config.json"), "w"), indent=1)
 EOF
+    # "carry": true (an SDK uplift of a package the kit cannot regenerate, fleet/uplift_qualify.py): the published programs on the
+    # variant's SDK, with that SDK version's mechanical program migration (skills/loom-migrate/versions)
+    if [ "$(qv "$v" "print(v.get('carry') is True)")" = True ]; then
+      csdk=$(qv "$v" "print(v.get('sdk', ''))")
+      [ "$csdk" = "0.3.0" ] || { echo "FAIL: carried variant $v: no program migration to SDK '$csdk' (only 0.3.0: sdk030_proposal_counts.py)"; exit 1; }
+      rm -rf "$pkg/program" && cp -rL "$vcard/program" "$pkg/program" || exit 1   # its own files: the card's stay as published (the baseline serves them)
+      "$T" "$here/skills/loom-migrate/scripts/sdk030_proposal_counts.py" "$pkg" || { echo "FAIL: SDK 0.3.0 program migration of $v"; exit 1; }
+    fi
   fi
   # ablation: every kernel.launch in PROGRAM matching REGEX ("PROGRAM:REGEX", PROGRAM * = any) runs twice
   "$T" - "$pkg/program/llm.loom" "$(qv "$v" "print(json.dumps(v.get('double') or []))")" <<'EOF'
@@ -953,6 +962,7 @@ print('gufo', k, [x.get(k) for x in r if x.get(k)], 'median', round(st.median(v)
       tail -3 "$out/determinism_${p1}_c$p2.log"; res[$s]=$(tail -1 "$out/determinism_${p1}_c$p2.log" | cut -c1-120);;
     ktest)
       grep -q '"catalog"' "$card/llm_config.json" && { res[$s]="SKIP (catalog package: no generated kernel tests)"; continue; }
+      [ "$carried" = 1 ] && { res[$s]="SKIP (a package from a kit not in this repo, fleet/carried.json: no generated kernel tests)"; continue; }
       serve_alone "$p1" >/dev/null 2>&1; for f in "$LOOM_SERVE_STATE"/*.pid; do [ -f "$f" ] && "$SV/stop.sh" "$(basename "$f" .pid)" >/dev/null 2>&1; done
       step "kernel tests $p1"; kt=$D/$p1/ktest; rm -rf "$kt"
       kenv=$(qv "$p1" "print(' '.join(f'{k}={x}' for k, x in (v.get('build') or {}).items()))")   # the variant's build env (e.g. GEMM_F16O) shapes the test cases too
@@ -1078,6 +1088,11 @@ PY
         LLAMACPP_DIR=${LLAMACPP_DIR:-$("$B/fetch_llamacpp.sh" "$WORK/llamacpp" "$tag" | tail -1)}; export LLAMACPP_DIR LLAMA_CACHE_BUILD=$tag
       fi
       export LOOM_KIT=${KIT[$p1]}
+      if [ "$carried" = 1 ]; then   # carried (fleet/carried.json): no kit models the package's chat program; its renderers/<call_format> does
+        cf=$("$T" -c "import json,sys; print((json.load(open(sys.argv[1])).get('chat') or {}).get('call_format') or '-')" "$D/$p1/pkg/llm_config.json")
+        [ -f "$B/renderers/$cf/chat_probe.py" ] || { res[$s]="ERROR: carried package with call_format '$cf' has no renderers/$cf"; echo "RESULT $job $s: ${res[$s]}"; continue; }
+        export LOOM_KIT=$B/renderers/$cf
+      fi
       # The reference outputs are invariant inputs: they are restored before gates.sh runs, so a run whose requests are all cached never loads the
       # reference engine (vLLM was 72 % of a typical job). The committed store .github/devlab/reference_cache/<org>__<repo>__<ENGINE>.tgz
       # (skills/loom-benchmark/scripts/reference_cache.py), automatically: ENGINE = vllm-<VERSION> for a safetensors package (its checkpoint's repo),
@@ -1100,8 +1115,17 @@ PY
         tar -xzf "$here/$rcache" -C "$D/$p1/bench" && echo "reference cache restored from $rcache"
       fi
       nref0=$("$T" "$B/reference_cache.py" count "$D/$p1/bench" 2>/dev/null || echo 0)
+      # A package whose own GGUF llama.cpp cannot load (reference_models.json, keyed by its checkpoint): the reference loads the
+      # publisher's mainline-layout file of the same tensors, sha256-pinned and fetched once per runner, and its answers are keyed by that file.
+      rgguf=$gguf; rref=
+      if [ -z "$safetensors" ]; then
+        rref=$("$T" "$B/reference_model.py" "$D/$p1/pkg" --cache "$WORK/reference-gguf" --tag "$tag" 2> "$out/reference_model_$p1.log") \
+          || { tail -2 "$out/reference_model_$p1.log"; res[$s]="ERROR: reference GGUF ($(tail -1 "$out/reference_model_$p1.log" | cut -c1-200))"; echo "RESULT $job $s: ${res[$s]}"; continue; }
+        [ -n "$rref" ] && { rgguf=$rref; cat "$out/reference_model_$p1.log"; }
+      fi
       step "gates $p1 LEVEL=$p2"
-      ( unset LLAMA_SPEC; FORCE=1 LEVEL=$p2 "$B/gates.sh" "$D/$p1/pkg" "$url" "$gguf" "$D/$p1/bench" "$LLAMA_PORT" ) > "$out/gates_$p1.out" 2>&1; rc=$?
+      ( unset LLAMA_SPEC; [ -n "$rref" ] && export REFERENCE_GGUF=$rref
+        FORCE=1 LEVEL=$p2 "$B/gates.sh" "$D/$p1/pkg" "$url" "$rgguf" "$D/$p1/bench" "$LLAMA_PORT" ) > "$out/gates_$p1.out" 2>&1; rc=$?
       mkdir -p "$out/gates_$p1"; cp "$D/$p1"/bench/gates.json "$D/$p1"/bench/gates_*.log "$out/gates_$p1/" 2>/dev/null
       if [ -n "$safetensors" ]; then   # the card's reference statement, install/load/memory logs of the vLLM reference
         cp "$D/$p1"/bench/reference.json "$D/vllm-state"/vllm-*.{log,mem,json} "$out/gates_$p1/" 2>/dev/null
