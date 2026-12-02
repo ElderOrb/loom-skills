@@ -145,7 +145,9 @@ Gufo (experiment field `gufo`: its pinned container image, model file and drafte
 with `make_info.py perf --source-kind local --power-mode 123w --power-evidence OUT/power_steps.json --run JOB --device DEV.json`
 (DEV.json names the machine; Vulkan and Gufo with `--backend vulkan|gufo`, Gufo also `--baseline-name Gufo --baseline-model
 OWNER/REPO/FILE --baseline-model-sha256 SHA --baseline-label "Gufo (UD-Q4_K_XL)"` and `--differs` lines for its drafting), the
-roofline with `make_info.py roofline --power 123w`. Gates still come from DevLab (final preset), and the other GPUs' rows keep their
+roofline with `make_info.py roofline --power 123w`. A further llama.cpp configuration (the `.mmap` step modifier, `-lm mmap`) is
+ingested per backend with `--backend rocm-mmap|vulkan-mmap` and ONE `--baseline-label` for both: the card shows it as one margin
+column (the faster backend) outside the best llama.cpp margin, and a local table states its power limit. Gates still come from DevLab (final preset), and the other GPUs' rows keep their
 DevLab sources (labelled so on the card).
 
 Card validation checks the assembled table, including ROCm rows from `--baseline-from-info` and carried Vulkan or reference-engine
