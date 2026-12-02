@@ -417,6 +417,16 @@ def check_baseline(api, record, current):
         raise ValueError(f"{repo}@{expected} SDK source differs from the qualified baseline")
 
 
+def same_sdk_ancestor(api, repo, tagged, revision, sdk):
+    """True when TAGGED is an earlier commit of REVISION's history that pins the same SDK: an existing prior-SDK tag made
+    before a later non-SDK commit (e.g. the Hub's config.json download marker) still marks a card on that SDK."""
+    history = {c.commit_id for c in api.list_repo_commits(repo, revision=revision)}
+    if tagged not in history:
+        return False
+    config = read_remote(api, repo, "llm_config.json", tagged)
+    return ((config or {}).get("sdk") or {}).get("hrx_loom") == sdk
+
+
 def ensure_tag(api, record, create):
     repo, revision = record["baseline_repo"], record["baseline_revision"]
     tag = f"v{record['baseline_sdk']}"
@@ -425,7 +435,7 @@ def ensure_tag(api, record, create):
         if tag not in {ref.name for ref in api.list_repo_refs(repo).tags}:
             return False
         tagged = api.model_info(repo, revision=tag).sha
-        if tagged != revision:
+        if tagged != revision and not same_sdk_ancestor(api, repo, tagged, revision, record["baseline_sdk"]):
             raise ValueError(f"{repo} tag {tag} points to {tagged}, expected {revision}")
         return True
 

@@ -271,5 +271,34 @@ class IssueTests(unittest.TestCase):
         self.assertEqual(receipt["state"], "closed")
 
 
+
+class PriorTagTests(unittest.TestCase):
+    """An existing prior-SDK tag on an earlier same-SDK commit of the baseline's history is accepted."""
+
+    def api(self, tag_sha, history, sdk_at):
+        from types import SimpleNamespace
+        return SimpleNamespace(
+            list_repo_refs=lambda repo: SimpleNamespace(tags=[SimpleNamespace(name="v0.2.0")]),
+            model_info=lambda repo, revision: SimpleNamespace(sha=tag_sha),
+            list_repo_commits=lambda repo, revision: [SimpleNamespace(commit_id=c) for c in history],
+            create_tag=lambda *a, **k: None)
+
+    def run_tag(self, api, sdk_at):
+        from unittest.mock import patch
+        record = {"baseline_repo": "loom-fun/m", "baseline_revision": "b" * 40, "baseline_sdk": "0.2.0"}
+        with patch.object(publish, "read_remote", lambda api, repo, name, rev: {"sdk": {"hrx_loom": sdk_at}}):
+            return publish.ensure_tag(api, record, create=True)
+
+    def test_tag_on_an_earlier_same_sdk_commit_is_kept(self):
+        api = self.api("a" * 40, ["b" * 40, "a" * 40], "0.2.0")
+        self.assertEqual(self.run_tag(api, "0.2.0"), "v0.2.0")
+
+    def test_tag_outside_the_history_or_on_another_sdk_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "points to"):
+            self.run_tag(self.api("c" * 40, ["b" * 40, "a" * 40], "0.2.0"), "0.2.0")
+        with self.assertRaisesRegex(ValueError, "points to"):
+            self.run_tag(self.api("a" * 40, ["b" * 40, "a" * 40], "0.1.0"), "0.1.0")
+
+
 if __name__ == "__main__":
     unittest.main()
