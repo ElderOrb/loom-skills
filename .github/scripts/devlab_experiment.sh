@@ -68,8 +68,10 @@ if [ "$rev" = main ] || [ "$(cat "$card/.fetched" 2>/dev/null)" != "$rev" ]; the
   step "fetch $repo"; rm -rf "$card"
   # a card with several presets (chat, chat-r9700, ...) needs one named: the first, as devlab_perf.sh does
   pf=$(curl -fsSL --retry 3 "$base/model.json" | python3 -c "import json,sys; p=list(json.load(sys.stdin)['presets']); print('--preset=' + p[0] if len(p) > 1 else '')")
-  HF_HOME="$WORK/hf-home" HF_HUB_CACHE="$WORK/hf-home/hub" "$root/.venv/bin/loom-fetch" "$base/model.json" $pf --no-input --materialize=copy --cache "$WORK/fetch-cache" --output="$card" || { echo "FAIL: loom-fetch"; exit 1; }
+  HF_HOME="$WORK/hf-home" HF_HUB_CACHE="$WORK/hf-home/hub" "$root/.venv/bin/loom-fetch" "$base/model.json" $pf --no-input --materialize=${FETCH_MATERIALIZE:-auto} --cache "$WORK/fetch-cache" --output="$card" || { echo "FAIL: loom-fetch"; exit 1; }
   curl -fsSL --retry 3 "$base/llm_config.json" -o "$card/llm_config.json" || exit 1
+  # auto hardlinks the weights out of the cache (one copy on disk, as devlab_perf.sh); a symlink fallback is copied before the cache goes
+  find "$card" -type l | while read -r l; do t=$(readlink -f "$l"); case "$t" in "$WORK/fetch-cache"/*|"$WORK/hf-home"/*) cp --remove-destination "$t" "$l" || exit 1;; esac; done || { echo "FAIL: materializing shared files"; exit 1; }
   rm -rf "$WORK/fetch-cache" "$WORK/hf-home"; echo "$rev" > "$card/.fetched"
 fi
 
