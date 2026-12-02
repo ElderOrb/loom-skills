@@ -979,8 +979,10 @@ print('gufo', k, [x.get(k) for x in r if x.get(k)], 'median', round(st.median(v)
         tar xzf "${KIT[$p1]:-$SK/loom-port-llm/starter}/$fam/kernel_tests.tar.gz" -C "$kt" || { res[$s]=ERROR; continue; }
         sdk_root "$p1" || { res[$s]=ERROR; continue; }   # the SDK the variant is served with (its templates' ABI)
         "$T" "$B/kernel_tests.py" "$kt" "$(cd "$kt" && ls -d model/*/*/test | head -1)" --loom-test "$SDKR/.venv/bin/loom-test" --loom-link "$SDKR/.venv/bin/loom-link" \
-          --device amdgpu -o "$out/ktest_$p1.json" > "$out/ktest_$p1.log" 2>&1
-        tail -5 "$out/ktest_$p1.log" | cut -c1-240; res[$s]=$(tail -1 "$out/ktest_$p1.log"); continue
+          --device amdgpu -o "$out/ktest_$p1.json" > "$out/ktest_$p1.log" 2>&1; rc=$?
+        tail -5 "$out/ktest_$p1.log" | cut -c1-240
+        tot=$(grep -oE "^[0-9]+/[0-9]+ passed" "$out/ktest_$p1.log" | tail -1)   # the PASS/FAIL prefix is what uplift_qualify.py read_gates reads
+        res[$s]="$([ $rc = 0 ] && [ -n "$tot" ] && [ "${tot%%/*}" = "$(echo "${tot#*/}" | cut -d' ' -f1)" ] && echo PASS || echo FAIL) ($tot; $fam templates)"; continue
       fi
       grep -q '"catalog"' "$card/llm_config.json" && { res[$s]="SKIP (catalog package: no generated kernel tests)"; continue; }
       [ "$carried" = 1 ] && { res[$s]="SKIP (a package from a kit not in this repo, fleet/carried.json: no generated kernel tests)"; continue; }

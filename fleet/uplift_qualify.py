@@ -450,6 +450,8 @@ def compare(request, out):
             if row["new"] == "skip" and key not in request["expected_gates"]:
                 row["status"] = "skip"
     for key in request["expected_gates"]:
+        if key == "kernel_tests" and request.get("baseline_catalog") and old.get(key) == "skip" and new.get(key) is not None:
+            continue   # a catalog baseline has no kernel tests to compare: the candidate's own result decides (gate_row)
         if (baseline and old.get(key) in {None, "skip"}) or new.get(key) is None:
             gates[key]["status"] = "missing"
     for key in request["historical_passing_gates"]:
@@ -606,6 +608,9 @@ def read_baseline(request):
     # build.py's package from this config, as for any generated card.
     if (cfg.get("catalog") and cfg.get("arch") not in FAMILY_GENERATORS) or not model.get("presets"):
         raise ValueError("the pinned catalog package has no compatible LLM regeneration path")
+    # a hand-written catalog baseline has no generated kernel tests (ktest SKIP): the regenerated candidate's own kernel tests
+    # are then the evidence (compare)
+    request["baseline_catalog"] = bool(cfg.get("catalog"))
     info = pinned_card(repo, revision, "info.json")
     lock = pinned_card(repo, revision, "model.json.lock")
     return cfg, pin, model, info, lock

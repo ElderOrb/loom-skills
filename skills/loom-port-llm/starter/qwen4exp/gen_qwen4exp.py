@@ -193,8 +193,10 @@ def build(a, cfg, tokenizer):
         bench.pop("catalog", None)   # regenerated from a catalog card's config: the package is generated now
         bench["family"] = {"name": ARCH, "source": SOURCE, "variant": bench.pop("_variant"), "preset": bench.pop("_preset"),
                            "draft_kinds": ["mtp"] if mtp else [], "memory": meta["memory"]}
-        if mtp:
+        if mtp and (bench.get("draft") or {}).get("kind") == "mtp":   # a draft-off build (SPEC=off) records no drafter
             bench["mtp"] = {"gguf": mtp, "layers": (cfg.get("mtp") or {}).get("layers", [])}
+        elif not (bench.get("draft") or {}).get("kind"):
+            bench.pop("serve", None)   # the drafting package's serve flags (catalog.py writes them for the MTP variant only)
 
     catalog.build(a, cfg, TEMPLATE, tokenizer, cat=meta, port_files=files, key=None, post=post)
 

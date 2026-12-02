@@ -144,6 +144,21 @@ class QualificationTests(unittest.TestCase):
             (other / "program/llm.loom").write_text("changed program\n", encoding="utf-8")
             self.assertNotEqual(uplift.package_sha256(other), digest)
 
+    def test_catalog_baseline_kernel_tests_are_the_candidates_own(self):
+        # a hand-written catalog baseline has no generated kernel tests: the regenerated candidate's result decides
+        for catalog, ktest, status in ((True, "PASS (76/76 passed; qwen4exp templates)", "pass"),
+                                       (True, "FAIL (75/76 passed; qwen4exp templates)", "regression"),
+                                       (False, "PASS (76/76 passed)", "missing")):
+            request = {"expected_gates": ["kernel_tests"], "historical_passing_gates": [], "expected_metrics": [],
+                       "expected_acceptance": [], "metric_sessions": 1, "streams4_sessions": 1, "baseline_catalog": catalog}
+            with tempfile.TemporaryDirectory() as folder:
+                out = Path(folder)
+                uplift.write(out / "summary.json", {"job": uplift.JOB, "runner": "devlab-test", "results": {
+                    "ktest:fun": "SKIP (catalog package: no generated kernel tests)", "ktest:staging": ktest}})
+                with patch.object(uplift, "read_metrics", side_effect=[({}, {}), ({}, {})]):
+                    _, gates, _ = uplift.compare(request, out)
+            self.assertEqual(gates["kernel_tests"]["status"], status, (catalog, ktest))
+
     def test_asset_origin_tokenizer_must_match_the_lock(self):
         # a catalog card (Qwen3.8-Flash-Next) locks its tokenizer as "@checkpoint/tokenizer.json", not a package-local file
         fixture = ROOT / "skills/loom-benchmark/scripts/card/test/r9700/pkg"
