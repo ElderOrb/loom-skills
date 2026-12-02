@@ -39,7 +39,7 @@ Kept (combined vs the generator base: AR decode +3.8 %, MTP decode +3.7 %, pp1k 
 - Prefill HC scaled route: the combine publishes an F32 inverse RMS and the matrix GEMMs rebuild the normalized operand (`hc_prefill_scaled` 1). pp2k +1.4 %, pp1k +0.9 %.
 - Draft depth 3. Depth 5 ties; 7 and 15 are slower.
 
-Round 2 kept (bit-identical, greedy text identical; same-prompt A/Bs on clean hosts):
+Round 2 kept (bit-identical, greedy text identical; same-prompt A/Bs on clean hosts; combined vs main e89c55a5 in one job: AR +3.0 %, MTP +1.2 %, prefill flat; the per-lever gains below overlap and do not add):
 
 - Shared expert beside routing (`ffn_shared_overlap` 1): the shared expert's gate/up runs beside the router projection and its down beside the top-10 selection. AR +1.1-1.8 %, MTP +0.8 %.
 - One-row AR recordings (`single_row_stage` 1): one-token packets run a one-row target suffix and layer-zero prefix, dropping ~236 zero-workgroup launches per token. AR +2.0 %.
@@ -63,6 +63,6 @@ Stopped:
 | MTP proposal gate (withhold low-confidence rows), depth 5/7 with the gate | Gate 3: -5 % (depth 3), -8 % (depth 5). The withheld row costs more accepted tokens than its verify row costs. Gate 1 ties. Not merged. |
 | Direct (uncached) parameter I/O | Refused: PLE rows are 90 B and HAL file transfers need 512-byte alignment. Lever stays open: align the PLE rows in the package. |
 
-Open gaps vs gufo (pp2048 split, ms/token): experts 0.287 vs 0.189. A pp2k pass touches all 512 experts on every layer, 77 GB of weights, which floors it at 0.152 ms/token at 230 GB/s; we stream at about 160 GB/s, gufo at about 199. HC is 0.104 vs 0.065 (the down GEMM runs 1 workgroup per CU, LDS-bound). AR decode is 28.9 vs about 32: dense projections, experts, head and GDN run at 186-233 GB/s; the HC mixers and launch gaps make up the rest.
+Open gaps vs gufo (pp2048 split, ms/token): experts 0.287 vs 0.189. A pp2k pass touches all 512 experts on every layer, 77 GB of weights, which floors it at 0.152 ms/token at 230 GB/s; we stream at about 160 GB/s, gufo at about 199. HC is 0.104 vs 0.065 (the down GEMM runs 1 workgroup per CU, LDS-bound). AR decode is 31.4 vs about 32 (28.9 before round 2): dense projections, experts, head and GDN run at 186-233 GB/s; the HC mixers and launch gaps make up the rest.
 
 DevLab measurement: on some Strix hosts the drafted and AR perf sessions stall (6-25 tok/s), and the published 0.2.0 card stalls the same way. Those stalls coincide with loadavg 13-20 and IO pressure 55-80 while the NVMe sits idle. A same-prompt check (`ab_decode.py`) or another host resolves it. `--parameter_mode=direct` is refused: PLE rows are 90 B and HAL file transfers need 512/512/512 alignment.

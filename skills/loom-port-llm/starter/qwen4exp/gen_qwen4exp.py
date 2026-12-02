@@ -184,6 +184,8 @@ def meta_for(cfg, gguf_dir):
         return found[0] if len(found) == 1 else None
     mtp = (cfg.get("mtp") or {}).get("gguf") or sibling("mtp-*.gguf")
     mtp = mtp if mtp and os.path.exists(mtp) else (os.path.join(gguf_dir, os.path.basename(mtp)) if mtp else None)
+    if mtp and not os.path.exists(mtp):   # the config names the other form of the head (shared / full): use the one port.sh linked
+        mtp = sibling("mtp-*.gguf") or mtp
     vis = cfg.get("vision") or {}
     mmproj = vis.get("mmproj") or sibling("mmproj-*.gguf")
     mmproj = mmproj if mmproj and os.path.exists(mmproj) else (os.path.join(gguf_dir, os.path.basename(mmproj)) if mmproj else None)
