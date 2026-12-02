@@ -401,20 +401,39 @@ def read_remote(api, repo, name, revision):
     return card_lib.load_json(api.hf_hub_download(repo, name, revision=revision))
 
 
-def check_baseline(api, record, current):
+def package_config(api, repo, revision):
+    """The package's SDK-bearing config at REVISION: llm_config.json, else catalog.json (a catalog package)."""
     from huggingface_hub.errors import EntryNotFoundError
 
+    try:
+        return read_remote(api, repo, "llm_config.json", revision)
+    except EntryNotFoundError:
+        return read_remote(api, repo, "catalog.json", revision)
+
+
+def check_baseline(api, record, current):
     repo, expected = record["baseline_repo"], record["baseline_revision"]
     if current != expected:
         raise ValueError(f"{repo} moved from qualified baseline {expected} to {current}; rerun qualification")
-    try:
-        config = read_remote(api, repo, "llm_config.json", expected)
-    except EntryNotFoundError:
-        config = read_remote(api, repo, "catalog.json", expected)
+    config = package_config(api, repo, expected)
     if sdk_version(config) != record["baseline_sdk"]:
         raise ValueError(f"{repo}@{expected} SDK pin differs from the qualified baseline")
     if record.get("baseline_sdk_selector") and sdk_pin.which(config.get("sdk") or sdk_pin.DEFAULT_PIN) != record["baseline_sdk_selector"]:
         raise ValueError(f"{repo}@{expected} SDK source differs from the qualified baseline")
+
+
+def same_sdk_ancestor(api, repo, tagged, revision, sdk):
+    """True when TAGGED is an earlier commit of REVISION's history that pins the same SDK: an existing prior-SDK tag made
+    before a later non-SDK commit (e.g. the Hub's config.json download marker) still marks a card on that SDK."""
+    history = {c.commit_id for c in api.list_repo_commits(repo, revision=revision)}
+    if tagged not in history:
+        return False
+    from huggingface_hub.errors import EntryNotFoundError
+
+    try:
+        return sdk_version(package_config(api, repo, tagged)) == sdk
+    except EntryNotFoundError:
+        return False   # no package config at the tagged commit: not a card on that SDK
 
 
 def ensure_tag(api, record, create):
@@ -425,7 +444,7 @@ def ensure_tag(api, record, create):
         if tag not in {ref.name for ref in api.list_repo_refs(repo).tags}:
             return False
         tagged = api.model_info(repo, revision=tag).sha
-        if tagged != revision:
+        if tagged != revision and not same_sdk_ancestor(api, repo, tagged, revision, record["baseline_sdk"]):
             raise ValueError(f"{repo} tag {tag} points to {tagged}, expected {revision}")
         return True
 
