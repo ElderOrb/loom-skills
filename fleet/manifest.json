@@ -1631,50 +1631,50 @@
     "Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf": {
      "origin": "quantized",
      "repo": "unsloth/Qwen3.8-Flash-Next-GGUF",
-     "revision": "766911a6b7369840a91dbcd95f9f997acaab6cd6",
+     "revision": "d96201194f103c906994f283f504209dc8d2a10c",
      "path": "UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf",
-     "size": 10946624,
+     "size": 10946618,
      "dump": "unsloth-Qwen3.8-Flash-Next-loom/gguf/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf.json.gz"
     },
     "Qwen3.8-Flash-Next-UD-Q4_K_XL-00002-of-00004.gguf": {
      "origin": "quantized",
      "repo": "unsloth/Qwen3.8-Flash-Next-GGUF",
-     "revision": "766911a6b7369840a91dbcd95f9f997acaab6cd6",
+     "revision": "d96201194f103c906994f283f504209dc8d2a10c",
      "path": "UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00002-of-00004.gguf",
-     "size": 49859583136,
+     "size": 49720539552,
      "dump": "unsloth-Qwen3.8-Flash-Next-loom/gguf/Qwen3.8-Flash-Next-UD-Q4_K_XL-00002-of-00004.gguf.json.gz"
     },
     "Qwen3.8-Flash-Next-UD-Q4_K_XL-00003-of-00004.gguf": {
      "origin": "quantized",
      "repo": "unsloth/Qwen3.8-Flash-Next-GGUF",
-     "revision": "766911a6b7369840a91dbcd95f9f997acaab6cd6",
+     "revision": "d96201194f103c906994f283f504209dc8d2a10c",
      "path": "UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00003-of-00004.gguf",
-     "size": 49376141504,
+     "size": 32803030176,
      "dump": "unsloth-Qwen3.8-Flash-Next-loom/gguf/Qwen3.8-Flash-Next-UD-Q4_K_XL-00003-of-00004.gguf.json.gz"
     },
     "Qwen3.8-Flash-Next-UD-Q4_K_XL-00004-of-00004.gguf": {
      "origin": "quantized",
      "repo": "unsloth/Qwen3.8-Flash-Next-GGUF",
-     "revision": "766911a6b7369840a91dbcd95f9f997acaab6cd6",
+     "revision": "d96201194f103c906994f283f504209dc8d2a10c",
      "path": "UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00004-of-00004.gguf",
-     "size": 12087983520,
+     "size": 28800138432,
      "dump": "unsloth-Qwen3.8-Flash-Next-loom/gguf/Qwen3.8-Flash-Next-UD-Q4_K_XL-00004-of-00004.gguf.json.gz"
     },
     "mmproj-BF16.gguf": {
      "origin": "quantized",
      "repo": "unsloth/Qwen3.8-Flash-Next-GGUF",
-     "revision": "766911a6b7369840a91dbcd95f9f997acaab6cd6",
+     "revision": "d96201194f103c906994f283f504209dc8d2a10c",
      "path": "mmproj-BF16.gguf",
      "size": 907542944,
      "dump": "unsloth-Qwen3.8-Flash-Next-loom/gguf/mmproj-BF16.gguf.json.gz"
     },
-    "mtp-Qwen3.8-Flash-Next-Q8_0.gguf": {
+    "mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf": {
      "origin": "quantized",
      "repo": "unsloth/Qwen3.8-Flash-Next-GGUF",
-     "revision": "766911a6b7369840a91dbcd95f9f997acaab6cd6",
-     "path": "mtp-Qwen3.8-Flash-Next-Q8_0.gguf",
-     "size": 4137429120,
-     "dump": "unsloth-Qwen3.8-Flash-Next-loom/gguf/mtp-Qwen3.8-Flash-Next-Q8_0.gguf.json.gz"
+     "revision": "d96201194f103c906994f283f504209dc8d2a10c",
+     "path": "MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf",
+     "size": 2786568256,
+     "dump": "unsloth-Qwen3.8-Flash-Next-loom/gguf/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf.json.gz"
     }
    }
   },
