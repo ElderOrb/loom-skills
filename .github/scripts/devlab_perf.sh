@@ -88,7 +88,8 @@
 #                               (job "vllm_max_len": --max-model-len, default the served context); perf_vllm_nN.jsonl, vllm_args_on.txt, vllm_kv_on.txt, vllm_version.txt (a card with no llama.cpp baseline)
 #          vllmc4[:N]           4 streams on vLLM without drafting, N (default 3) runs of c4_steady.py: c4_vllm_nN.txt
 #          gufoperf:N[:long]    Gufo (job/experiment "gufo": {"image": DOCKER_IMAGE@sha256, "model": "OWNER/REPO@REV/FILE", "draft": "OWNER/REPO@REV/FILE",
-#                               "speculative": "dflash2", "context": 65536}) serving ITS OWN model through its OpenAI server (gufo serve llm, the release
+#                               "speculative": "dflash2"|"mtp" (mtp passes the draft as --mtp-model), "projector": "OWNER/REPO@REV/FILE" (--mmproj),
+#                               "context": 65536}; a split GGUF names its -00001-of-N shard, the rest are fetched/mounted beside it) serving ITS OWN model through its OpenAI server (gufo serve llm, the release
 #                               container under docker), perf.py --kind gufo N times (client-timed like Loom): perf_gufo.jsonl, gufo_args_on.txt,
 #                               gufo_version.txt, gufo_model.txt (file + sha256), gufo_metrics_on_*.txt (its /metrics after each session: drafted acceptance)
 #          gufoc4[:N]           4 streams on Gufo without drafting (--speculative off --sessions 4), N (default 3) runs of c4_steady.py: c4_gufo.txt
@@ -725,7 +726,12 @@ gufo_path() {   # gufo_path OWNER/REPO[@REV]/FILE -> a local file: the user's HF
     local hub=${HF_HOME:-$HOME/.cache/huggingface}/hub/models--${r//\//--} c
     for c in "$hub"/snapshots/$([ "$rev" = main ] && echo '*' || echo "$rev")*/"$name"; do [ -f "$c" ] && { echo "$c"; return 0; }; done
   fi
-  local dst=$WORK/hf/$r/$rev/$name; [ -f "$dst" ] || { mkdir -p "${dst%/*}" && curl -fsSL --retry 3 ${HF_TOKEN:+-H "Authorization: Bearer $HF_TOKEN"} "https://huggingface.co/$r/resolve/$rev/$name" -o "$dst.part" && mv "$dst.part" "$dst"; } || return 1
+  local dst=$WORK/hf/$r/$rev/$name n k all=$name
+  if [[ $name =~ ^(.*)-00001-of-([0-9]{5})\.gguf$ ]]; then all=; n=$((10#${BASH_REMATCH[2]}))   # a split GGUF: every shard, same directory
+    for k in $(seq 1 $n); do all="$all $(printf '%s-%05d-of-%s.gguf' "${BASH_REMATCH[1]##*/}" "$k" "${BASH_REMATCH[2]}")"; done; fi
+  for k in $all; do local d=${dst%/*}/$k
+    [ -f "$d" ] || { mkdir -p "${d%/*}" && curl -fsSL --retry 3 ${HF_TOKEN:+-H "Authorization: Bearer $HF_TOKEN"} "https://huggingface.co/$r/resolve/$rev/$( [[ $name == */* ]] && echo "${name%/*}/" )$k" -o "$d.part" && mv "$d.part" "$d"; } || return 1
+  done
   echo "$dst"
 }
 gufo_up() {   # gufo_up on|off: Gufo's OpenAI server (gufo serve llm) in its release container, serving the job's "gufo" model; on = its drafting
@@ -735,23 +741,30 @@ gufo_up() {   # gufo_up on|off: Gufo's OpenAI server (gufo serve llm) in its rel
   for f in "$LOOM_SERVE_STATE"/*.pid; do [ -f "$f" ] && "$SV/stop.sh" "$(basename "$f" .pid)" >/dev/null 2>&1; done
   "$B/llamacpp_server.sh" --stop "$LLAMA_PORT" >/dev/null 2>&1
   command -v docker >/dev/null || { echo "no docker: the Gufo steps run its release container"; return 1; }
-  local img model draft spec ctx mf df args vols
+  local img model draft spec ctx proj mf df pf args vols m
   img=$(q "print((j.get('gufo') or e.get('gufo') or {}).get('image') or '')"); model=$(q "print((j.get('gufo') or e.get('gufo') or {}).get('model') or '')")
   draft=$(q "print((j.get('gufo') or e.get('gufo') or {}).get('draft') or '')"); spec=$(q "print((j.get('gufo') or e.get('gufo') or {}).get('speculative') or 'off')")
-  ctx=$(q "print((j.get('gufo') or e.get('gufo') or {}).get('context') or 65536)")
+  ctx=$(q "print((j.get('gufo') or e.get('gufo') or {}).get('context') or 65536)"); proj=$(q "print((j.get('gufo') or e.get('gufo') or {}).get('projector') or '')")
   [ -n "$img" ] && [ -n "$model" ] || { echo "job/experiment \"gufo\" needs image and model"; return 1; }
   mf=$(gufo_path "$model") || { echo "FAIL: gufo model $model"; return 1; }
   args="--model $mf --served-model-name gufo-card --context $ctx"
+  if [ -n "$proj" ]; then pf=$(gufo_path "$proj") || { echo "FAIL: gufo projector $proj"; return 1; }; args="$args --mmproj $pf"; fi
   if [ "$1" = on ] && [ "$spec" != off ]; then
     df=$(gufo_path "$draft") || { echo "FAIL: gufo draft $draft"; return 1; }
-    args="$args --speculative $spec --dflash-model $df --sessions 1"
+    if [ "$spec" = mtp ]; then args="$args --speculative mtp --mtp-model $df --sessions 1"; else args="$args --speculative $spec --dflash-model $df --sessions 1"; fi
   else args="$args --speculative off --sessions 4"; fi
-  # the container sees only the resolved files (an HF cache snapshot entry is a symlink into blobs/), read-only
-  local rmf rdf; rmf=$(readlink -f "$mf"); vols="-v $rmf:$rmf:ro"; [ -n "${df:-}" ] && { rdf=$(readlink -f "$df"); vols="$vols -v $rdf:$rdf:ro"; }
-  local rargs=${args//$mf/$rmf}; [ -n "${df:-}" ] && rargs=${rargs//$df/$rdf}
+  # read-only mounts at the same paths, so the server keeps the file names (a split GGUF finds its other shards beside the first):
+  # the whole HF hub for cache files (snapshot entries link into blobs/, which may link on into a deduplicating store), else each file's directory
+  local hub=${HF_HOME:-$HOME/.cache/huggingface}/hub rargs=$args; vols=
+  for m in "$mf" ${df:+"$df"} ${pf:+"$pf"}; do
+    if [[ $m == "$hub"/* ]]; then [[ $vols == *"-v $hub:"* ]] || vols="$vols -v $hub:$hub:ro"; else vols="$vols -v ${m%/*}:${m%/*}:ro"; fi
+  done
   echo "$args" | sed -e "s#${HF_HOME:-$HOME/.cache/huggingface}/hub/#hfcache:#g" -e "s#$WORK/hf/#hf:#g" > "$out/gufo_args_$1.txt"
   { echo "image $img"; docker image inspect --format '{{index .RepoDigests 0}}' "${img%@*}" 2>/dev/null; docker run --rm "$img" gufo --version 2>/dev/null | head -3; } > "$out/gufo_version.txt"
-  { echo "model $model sha256 $(gufo_sha "$mf")"; [ -n "${df:-}" ] && echo "draft $draft sha256 $(gufo_sha "$df")"; } > "$out/gufo_model.txt"
+  { echo "model $model sha256 $(gufo_sha "$mf")"
+    if [[ $mf =~ -00001-of-([0-9]{5})\.gguf$ ]]; then local k sh; for k in $(seq 2 $((10#${BASH_REMATCH[1]}))); do
+      sh=${mf/-00001-of-/$(printf -- '-%05d-of-' "$k")}; echo "shard $k sha256 $(gufo_sha "$sh")"; done; fi
+    [ -n "${df:-}" ] && echo "draft $draft sha256 $(gufo_sha "$df")"; [ -n "${pf:-}" ] && echo "projector $proj sha256 $(gufo_sha "$pf")"; } > "$out/gufo_model.txt"
   "$B/wait_vram.sh" "gufo serve ($1)" 1024 180 "$out/vram_log.txt"
   mem_guard "gufo $1" || return 1
   step "gufo serve ($1): $(cat "$out/gufo_args_$1.txt")"
