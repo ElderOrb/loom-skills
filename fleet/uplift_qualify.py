@@ -524,8 +524,17 @@ def stage_package(local, out, baseline_model, baseline_lock, candidate_install, 
             path.write_bytes(normalize_program(filename.decode("utf-8")).encode("utf-8") + ending + lf + body)
     locked = {entry["origin"]: entry for entry in baseline_lock["files"]}
     tokenizer = out / "tokenizer.json"
-    locked["tokenizer.json"].update(size=tokenizer.stat().st_size,
-                                    sha256=hashlib.sha256(tokenizer.read_bytes()).hexdigest())
+    size, digest = tokenizer.stat().st_size, hashlib.sha256(tokenizer.read_bytes()).hexdigest()
+    if "tokenizer.json" in locked:   # a package-local tokenizer: the lock follows the candidate's file
+        locked["tokenizer.json"].update(size=size, sha256=digest)
+    else:   # an asset origin (a catalog card's "@checkpoint/tokenizer.json"): fetched from the source, so it must not change
+        origins = [o for o in locked if o.rsplit("/", 1)[-1] == "tokenizer.json"]
+        if len(origins) != 1:
+            raise ValueError(f"the pinned card's lock has no single tokenizer entry ({origins})")
+        origin = origins[0]
+        entry = locked[origin]
+        if (entry.get("sha256"), entry.get("size")) != (digest, size):
+            raise ValueError(f"candidate tokenizer differs from the locked asset {origin}")
     write(out / "model.json", model, sort_keys=False)
     write(out / "llm_config.json", cfg)
     write(out / "model.json.lock", baseline_lock)

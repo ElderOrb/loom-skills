@@ -144,6 +144,28 @@ class QualificationTests(unittest.TestCase):
             (other / "program/llm.loom").write_text("changed program\n", encoding="utf-8")
             self.assertNotEqual(uplift.package_sha256(other), digest)
 
+    def test_asset_origin_tokenizer_must_match_the_lock(self):
+        # a catalog card (Qwen3.8-Flash-Next) locks its tokenizer as "@checkpoint/tokenizer.json", not a package-local file
+        fixture = ROOT / "skills/loom-benchmark/scripts/card/test/r9700/pkg"
+        model = uplift.load(fixture / "model.json")
+        revision = "a" * 40
+        install = {"hrx_loom": "0.3.0", "source": "pypi", "wheel_sha256": "a" * 64}
+        text = b"{}"
+        lock = {"scope": "assets", "origins": {}, "files": [
+            {"origin": "@checkpoint/tokenizer.json", "size": len(text), "sha256": __import__("hashlib").sha256(text).hexdigest()}]}
+        with tempfile.TemporaryDirectory() as folder:
+            local = Path(folder) / "candidate"
+            uplift.write(local / "model.json", model, sort_keys=False)
+            uplift.write(local / "llm_config.json", {"gguf": "/local/w.gguf", "generator": {"skills_commit": revision, "hrx_loom": install}})
+            (local / "program").mkdir()
+            (local / "program/llm.loom").write_text("IR\n", encoding="utf-8")
+            (local / "tokenizer.json").write_bytes(text)
+            uplift.stage_package(local, Path(folder) / "ok", model, lock, install, {"generator_revision": revision})
+            self.assertEqual(uplift.load(Path(folder) / "ok/model.json.lock"), lock)
+            (local / "tokenizer.json").write_bytes(b"{ }")
+            with self.assertRaisesRegex(ValueError, "differs from the locked asset"):
+                uplift.stage_package(local, Path(folder) / "bad", model, lock, install, {"generator_revision": revision})
+
     def test_failure_report_preserves_reviewed_staging_parent_without_candidate(self):
         request = {"baseline_repo": "loom-fun/Example", "staging_parent": "a" * 40}
         result = uplift.report(request, gates={"build": uplift.gate_row(None, "fail")}, error="build failed")
