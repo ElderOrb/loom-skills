@@ -8,14 +8,24 @@ For every assistant turn of a deterministic tool-using conversation it checks
   2. reuse: prompt_tokens_details.cached_tokens (the previous turn's history is retained);
   3. golden: Loom's greedy output vs llama.cpp's on the *same prompt ids* (log-prob gap at
      the first divergence; a near-tie by the compare rule, bench_common.near_tie), when --llama is given;
-  4. tool calls: parsed name/arguments are valid JSON for the declared function.
+  4. tool calls: parsed name/arguments are valid JSON for the declared function;
+  5. serialization: the same request serialized the other ways clients do must count the same input_tokens and give the same
+     greedy reply (content, reasoning, tool calls, finish, completion tokens): compact UTF-8 (separators "," ":", httpx >= 0.28
+     and so the OpenAI Python SDK), and ASCII-escaped ("\\u00e9" for "e-acute": requests json=, httpx < 0.28, .NET) spaced and compact. The
+     tool descriptions hold non-ASCII text (e-acute, em dash, CJK, multiplication sign) so the escapes matter. The token count is
+     also taken through the OpenAI SDK's own serializer (the gate installs `openai` when missing and says when that leg was
+     skipped: a note and sdk_tokens absent from the turn record). A chat program that prints tool definitions with the client's
+     whitespace or escapes fails here (Qwen3.5-2B, 29 tools: 12,143 prompt tokens compact vs 13,100 spaced, #1795).
 
 usage: agent_golden.py PKG LOOM_URL [--llama URL] [--thinking on|off|default] [--out FILE]
 Exit status 1 if a rendering, reuse or tool-call check fails or a divergence is not a near-tie.
 """
 import argparse
 import difflib
+import importlib
 import json
+import struct
+import subprocess
 import sys
 
 import requests
@@ -23,10 +33,10 @@ import requests
 from bench_common import Package, llama_greedy, near_tie, near_tie_at, text_divergence, top_logprobs
 
 TOOLS = [
-    {"type": "function", "function": {"name": "get_weather", "description": "Current weather for a city.",
+    {"type": "function", "function": {"name": "get_weather", "description": "Current weather for a city (e.g. Z\u00fcrich, \u6771\u4eac) \u2014 in \u00b0C.",
      "parameters": {"type": "object", "properties": {"city": {"type": "string", "description": "City name"}},
                     "required": ["city"]}}},
-    {"type": "function", "function": {"name": "calculator", "description": "Evaluate an arithmetic expression.",
+    {"type": "function", "function": {"name": "calculator", "description": "Evaluate an arithmetic expression, e.g. (24 - 12) \u00d7 3.5 \u2014 use * for \u00d7.",
      "parameters": {"type": "object", "properties": {"expression": {"type": "string"}}, "required": ["expression"]}}},
 ]
 WEATHER = {"paris": {"temp_c": 18, "sky": "sunny"}, "tokyo": {"temp_c": 24, "sky": "cloudy"},
@@ -50,10 +60,66 @@ def run_tool(call):
     return json.dumps({"error": "unknown tool"})
 
 
-def post(url, body, path="/v1/chat/completions"):
-    # Serialized like the template's `tojson` so tool definitions print identically.
-    data = json.dumps(body, ensure_ascii=False).encode()
+def post(url, body, path="/v1/chat/completions", compact=False, ascii=False):
+    # Spaced UTF-8 (json.dumps spacing, the template's `tojson` print) unless COMPACT (what httpx >= 0.28 sends) and/or ASCII
+    # (non-ASCII escaped as \\uXXXX: what requests json=, httpx < 0.28 and .NET send).
+    data = json.dumps(body, ensure_ascii=ascii, separators=(",", ":") if compact else None).encode()
     return requests.post(url + path, data=data, timeout=1800, headers={"Content-Type": "application/json"}).json()
+
+
+_SDK = {"tried": False, "reason": None}
+
+
+def sdk_input_tokens(url, body):
+    """input_tokens of BODY sent through the OpenAI Python SDK's own serializer (httpx); None when the SDK is not available
+    (_SDK["reason"] says why; one install attempt of `openai` per process)."""
+    try:
+        import openai
+    except ImportError:
+        if _SDK["tried"]:
+            return None
+        _SDK["tried"] = True
+        print("     note: openai is not installed; installing it with pip for the SDK serialization leg", flush=True)
+        done = subprocess.run([sys.executable, "-m", "pip", "install", "-q", "openai"], capture_output=True, text=True)
+        try:
+            importlib.invalidate_caches()
+            import openai
+        except ImportError:
+            _SDK["reason"] = f"openai is not installed and pip install failed (rc {done.returncode}): {done.stderr.strip()[-200:]}"
+            print("     note: SDK leg skipped:", _SDK["reason"], flush=True)
+            return None
+    client = openai.OpenAI(base_url=url + "/v1", api_key="none", timeout=1800, max_retries=0)
+    return client.post("/chat/completions/input_tokens", body=body, cast_to=dict).get("input_tokens")
+
+
+def check_serialization(url, body, reply, max_tokens, prompt):
+    """The other serializations of the spaced UTF-8 request BODY whose reply is REPLY and whose input_tokens are PROMPT: compact
+    UTF-8, ASCII-escaped spaced and compact (count and, for compact and ASCII spaced, the greedy reply), and the OpenAI SDK's
+    own (count). Fields for the turn record; serialization_ok when every count and reply equals the spaced UTF-8 one."""
+    counts = "/v1/chat/completions/input_tokens"
+    rec = {"compact_tokens": post(url, body, counts, compact=True).get("input_tokens"),
+           "ascii_tokens": post(url, body, counts, ascii=True).get("input_tokens"),
+           "ascii_compact_tokens": post(url, body, counts, compact=True, ascii=True).get("input_tokens")}
+    sdk_tokens = sdk_input_tokens(url, body)
+    rec["sdk_tokens"] = sdk_tokens if sdk_tokens is not None else "skipped"
+    full = dict(body, max_tokens=max_tokens, temperature=0)
+    rec["compact_same_reply"] = same_reply(post(url, full, compact=True), reply)
+    rec["ascii_same_reply"] = same_reply(post(url, full, ascii=True), reply)
+    rec["serialization_ok"] = (all(rec[k] == prompt for k in ("compact_tokens", "ascii_tokens", "ascii_compact_tokens"))
+                               and rec["compact_same_reply"] and rec["ascii_same_reply"] and sdk_tokens in (None, prompt))
+    return rec
+
+
+def same_reply(other, reply):
+    return "error" not in other and reply_key(other) == reply_key(reply)
+
+
+def reply_key(r):
+    """What a reply must share between two serializations of one request: greedy output and its accounting."""
+    ch, m, u = r["choices"][0], r["choices"][0]["message"], r["usage"]
+    calls = [(c["function"]["name"], c["function"]["arguments"]) for c in m.get("tool_calls") or []]
+    return {"content": m.get("content"), "reasoning": m.get("reasoning_content"), "calls": calls,
+            "finish": ch["finish_reason"], "completion_tokens": u["completion_tokens"]}
 
 
 def near_at(ids, tops, loom_id, k, llama=None, prompt=(), pkg=None):
@@ -92,6 +158,33 @@ def choose_rebuild(P, raw, alternatives, gids, gtops):
                 and not near_at(gids, gtops, d[1], d[0])):
             raw, ids, d = alt, aids, da
     return raw, ids, d
+
+
+def ascii_escaped_calls(raw, marker):
+    """RAW with the non-ASCII characters of its tool calls spelled as \\uXXXX (JSON's ensure_ascii spelling): a model may write
+    its call arguments that way, and the parsed reply (decoded) can't tell. The rebuild prints them raw, as the template does,
+    so this spelling is an alternative the golden comparison may choose. -> RAW itself when nothing changes."""
+    start = raw.find(marker) if marker else 0
+    start = max(start, 0)
+    tail = "".join(c if ord(c) < 128 else "".join("\\u%04x" % u for u in
+                   (struct.unpack("<%dH" % (len(c.encode("utf-16-le")) // 2), c.encode("utf-16-le")))) for c in raw[start:])
+    return raw[:start] + tail
+
+
+def escaped_alternatives(P, raw, completion_tokens, overheads=(0, 1)):
+    """The ASCII-escaped spelling of RAW's tool calls, as a list for choose_rebuild, only when Loom's generated length says it wrote it:
+    the tokens Loom generated beyond the reply text are the structural ones the rebuild omits (a call tag, a stop token), as many
+    as OVERHEADS says for tool-call turns that matched the golden in plain ASCII, and the length left must be nearer to the
+    escaped spelling's token count than to the decoded rebuild's, for every such overhead. The golden is cut at Loom's
+    completion_tokens and text_divergence compares only the overlap, so a longer spelling offered for a reply that really wrote
+    the decoded characters would hide its divergence. (Loom does not return its generated ids; re-tokenizing the escaped text can
+    differ from the model's own split by a token, an escape adds three or more.)"""
+    escaped = ascii_escaped_calls(raw, P.chat.get("call_marker") or "")
+    if escaped == raw:
+        return []
+    decoded, escaped_n = len(P.ids(raw)), len(P.ids(escaped))
+    near = lambda o: abs(completion_tokens - o - escaped_n) < abs(completion_tokens - o - decoded)
+    return [escaped] if overheads and all(near(o) for o in overheads) else []
 
 
 def history_edits(hist, prompt):
@@ -217,6 +310,7 @@ def main():
     extra = {} if thinking is None else {"chat_template_kwargs": {"enable_thinking": thinking}}
     msgs = [{"role": "system", "content": "You are a helpful assistant. Use the tools when they help."}]
     turns, failures, prev_total, prev_text = [], 0, 0, ""
+    overheads = set()   # completion_tokens minus the rebuilt reply's tokens, on tool-call turns that matched the golden in plain ASCII
     prev_prompt, prev_verified = "", 0   # the previous turn's prompt, and how much of its output the golden verified
     prev_ids = []
     for task in TASKS:
@@ -233,6 +327,8 @@ def main():
                    "cached": u.get("prompt_tokens_details", {}).get("cached_tokens", 0), "completion": u["completion_tokens"],
                    "finish": ch["finish_reason"], "calls": [c["function"]["name"] for c in m.get("tool_calls") or []]}
             rec["render_ok"] = rec["prompt_tokens"] == rec["rendered_tokens"]
+            # Serialization: the same request with compact JSON must give the same prompt and the same greedy reply.
+            rec.update(check_serialization(a.url, dict(model=P.model_id, messages=msgs, tools=TOOLS, **extra), r, a.max_tokens, rec["prompt_tokens"]))
             # Inside a tool loop the previous turn's prompt + output is retained and must be reused.
             # (A new user query may legitimately re-render earlier turns: Qwen templates drop old reasoning.)
             # A template that rewrites the retained history (e.g. drops the previous turn's reasoning when
@@ -303,6 +399,15 @@ def main():
                     # (EOS before the think close; small thinking models do under greedy). The parsed message
                     # can't tell, so the unclosed rebuild is an alternative too.
                     alts.append(P.raw_from_chat(m, False, thinking, prompt))
+                if m.get("tool_calls"):
+                    # Every spelling the kit lists (Llama 3.2: with and without the python tag) also in its escaped form.
+                    for candidate in [raw] + alts:
+                        alts += [e for e in escaped_alternatives(P, candidate, u["completion_tokens"], overheads or (1, 2)) if e not in alts]
+                    esc_text = ascii_escaped_calls(raw, P.chat.get("call_marker") or "")
+                    if esc_text != raw:   # the numbers behind the choice, for a turn whose arguments hold non-ASCII text
+                        rec["escaped_spelling"] = {"completion_tokens": u["completion_tokens"], "raw_tokens": len(P.ids(raw)),
+                                                   "escaped_tokens": len(P.ids(esc_text)), "overheads": sorted(overheads),
+                                                   "offered": esc_text in alts}
                 gp, plain = P.chat.get("generation_prompt", ""), P.chat.get("generation_prompt_plain", "")
                 on = P.chat.get("thinking_default") if thinking is None else thinking
                 block = plain[len(gp):] if plain.startswith(gp) else ""
@@ -313,10 +418,15 @@ def main():
                     # write that block itself, which the parsed reply can't show; only when Loom generated enough
                     # tokens to hold it (as output_dropped counts), so it can't hide a divergence at token 0.
                     alts += [block + r for r in [raw] + alts]
+                raw0 = raw
                 raw, loom_ids, d = choose_rebuild(P, raw, alts, gids, gtops)
+                if "escaped_spelling" in rec:
+                    rec["escaped_spelling"]["chosen"] = raw != raw0
                 raw, d = call_whitespace(P, raw, gids, d)
                 loom_ids = P.ids(raw)
                 rec["golden_match"] = d is None
+                if d is None and raw.isascii() and m.get("tool_calls"):
+                    overheads.add(u["completion_tokens"] - len(loom_ids))
                 loom_rest = ""   # set below on a divergence; the unpublished-output rule can fail a matching turn
                 if d is not None:
                     k, loom_id, loom_rest = d
@@ -358,7 +468,7 @@ def main():
                     # short reply is a prefix of any golden, so it is not a match.
                     rec["golden_match"], rec["near_tie"], rec["unpublished"] = False, False, [len(loom_ids), u["completion_tokens"]]
             golden_ok = rec.get("golden_match", True) or rec.get("near_tie", False)
-            ok = rec["render_ok"] and rec["reuse_ok"] and rec["calls_ok"] and golden_ok
+            ok = rec["render_ok"] and rec["reuse_ok"] and rec["calls_ok"] and golden_ok and rec["serialization_ok"]
             failures += not ok
             print(("OK  " if ok else "FAIL"), json.dumps(rec), flush=True)
             if ch["finish_reason"] == "stop" and not (m.get("content") or m.get("tool_calls")):
@@ -380,6 +490,25 @@ def main():
                 break
             for c in m["tool_calls"]:
                 msgs.append({"role": "tool", "tool_call_id": c["id"], "content": run_tool(c)})
+    # Non-ASCII call arguments in history, whatever the model writes: a scripted assistant turn whose arguments a client sent with
+    # \\uXXXX escapes must print like the template's tojson of the parsed object (raw), under every request serialization.
+    scripted = [{"role": "system", "content": "You are a helpful assistant. Use the tools when they help."},
+                {"role": "user", "content": "Weather in Z\u00fcrich, then (24 - 12) \u00d7 3.5?"},
+                {"role": "assistant", "content": "", "tool_calls": [
+                    {"id": "call_0", "type": "function", "function": {"name": "get_weather", "arguments": json.dumps({"city": "Z\u00fcrich", "tags": ["Z\u00fcrich", {"k": "\u6771\u4eac"}]})}},
+                    {"id": "call_1", "type": "function", "function": {
+                        "name": "calculator", "arguments": json.dumps({"expression": "(24 - 12) \u00d7 3.5 \u2014 \u6771\u4eac \U0001f600"})}}]},
+                {"role": "tool", "tool_call_id": "call_0", "content": "18 \u00b0C"},
+                {"role": "tool", "tool_call_id": "call_1", "content": "42.0"}]
+    body = dict(model=P.model_id, messages=scripted, tools=TOOLS, **extra)
+    counts = "/v1/chat/completions/input_tokens"
+    want = len(P.ids(P.render_messages(scripted, TOOLS, thinking)))
+    got = {"spaced": post(a.url, body, counts).get("input_tokens"), "compact": post(a.url, body, counts, compact=True).get("input_tokens"),
+           "ascii": post(a.url, body, counts, ascii=True).get("input_tokens"),
+           "ascii_compact": post(a.url, body, counts, compact=True, ascii=True).get("input_tokens")}
+    ok = all(v == want for v in got.values())
+    print(("OK   " if ok else "FAIL ") + json.dumps({"task": "scripted history, non-ASCII call arguments", "rendered_tokens": want, **got}), flush=True)
+    failures += not ok
     print(f"{len(turns)} turns, {failures} failing; final answer: {(msgs[-1].get('content') or '')[:200]!r}")
     if a.out:
         json.dump({"turns": turns, "messages": msgs}, open(a.out, "w"), indent=1)

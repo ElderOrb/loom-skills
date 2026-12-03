@@ -175,4 +175,77 @@ for name, raw, alts, gold, tops, want, passes in rebuild_cases:
     ok = chosen == want and ids == CharP.ids(want) and accepted == passes
     bad += not ok
     print(("ok  " if ok else "FAIL"), name, "->", chosen, accepted)
+# Serialization check (#1795): a server that prints tool definitions with the client's whitespace fails it, one that does not passes.
+import agent_golden as ag  # noqa: E402
+
+
+def fake_server(respace):
+    """post() of a server whose prompt is 12,143 tokens for compact or ASCII-escaped JSON and 13,100 for spaced UTF-8 JSON unless
+    RESPACE (the fix)."""
+    def post(url, body, path="/v1/chat/completions", compact=False, ascii=False):
+        short = (compact or ascii) and not respace
+        if path.endswith("input_tokens"):
+            return {"input_tokens": 12143 if short else 13100}
+        return {"choices": [{"message": {"content": "other" if short else "calling", "tool_calls": []}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 13100, "completion_tokens": 3}}
+    return post
+
+
+reply = {"choices": [{"message": {"content": "calling", "tool_calls": []}, "finish_reason": "stop"}],
+         "usage": {"prompt_tokens": 13100, "completion_tokens": 3}}
+for fixed in (False, True):
+    ag.post, ag.sdk_input_tokens = fake_server(fixed), lambda url, body: None
+    got = ag.check_serialization("", {}, reply, 16, 13100)
+    ok = got["serialization_ok"] == fixed
+    print("ok  " if ok else "FAIL", "serialization check, chat program", "with" if fixed else "without", "the respacing ->", got["serialization_ok"])
+    bad += not ok
+
+# The escaped spelling of the call arguments is an alternative for the rebuild only when it is as long as what Loom generated:
+# the golden is cut at Loom's completion_tokens, so a longer spelling would hide a reply that really wrote the decoded characters.
+class CharTok:   # one token per character
+    def decode(self, ids, skip_special_tokens=False):
+        return "".join(map(chr, ids))
+
+    def encode(self, text, add_special_tokens=False):
+        return type("E", (), {"ids": [ord(c) for c in text]})()
+
+
+class FakeP:
+    chat = {"call_marker": ""}
+    tok = CharTok()
+
+    def ids(self, text):
+        return [ord(c) for c in text]
+
+
+import agent_golden as ag2  # noqa: E402
+RAW = '{"name": "calculator", "parameters": {"expression": "(24 - 12) \u00d7 3.5"}}'
+ESC = ag2.ascii_escaped_calls(RAW, "")
+fp = FakeP()
+for name, completion, want in (("the reply wrote the decoded character (as many tokens as the raw rebuild)", len(RAW), []),
+                               ("the reply wrote the escape (as many tokens as the escaped spelling)", len(ESC), [ESC])):
+    got = ag2.escaped_alternatives(fp, RAW, completion, (0, 1))
+    ok = got == want
+    print("ok  " if ok else "FAIL", "escaped alternative:", name, "->", bool(got))
+    bad += not ok
+# End to end: llama.cpp's golden (cut at Loom's completion_tokens) wrote the escape; Loom wrote the decoded character.
+golden = fp.ids(ESC)[:len(RAW)]
+alts = ag2.escaped_alternatives(fp, RAW, len(RAW), (0, 1))
+_, _, d = ag2.choose_rebuild(fp, RAW, alts, golden, [])
+ok = d is not None
+print("ok  " if ok else "FAIL", "a raw reply against an escaped golden still diverges ->", d and d[0])
+bad += not ok
+golden = fp.ids(ESC)
+alts = ag2.escaped_alternatives(fp, RAW, len(ESC), (0, 1))
+_, _, d = ag2.choose_rebuild(fp, RAW, alts, golden, [])
+ok = d is None
+print("ok  " if ok else "FAIL", "an escaped reply against an escaped golden matches ->", d)
+bad += not ok
+ok = ag2.escaped_alternatives(fp, RAW, len(ESC) + 2, (2,)) == [ESC] and not ag2.escaped_alternatives(fp, RAW, len(RAW) + 2, (2,))
+# the model's own split of the escaped text may be a token shorter than the re-tokenization: still nearer to the escaped length
+ok = ok and ag2.escaped_alternatives(fp, RAW, len(ESC) + 2 - 1, (2,)) == [ESC] and not ag2.escaped_alternatives(fp, RAW, len(RAW) + 2 + 1, (2,))
+print("ok  " if ok else "FAIL", "escaped alternative with the structural overhead of the plain ASCII turns")
+bad += not ok
+
 sys.exit(1 if bad else 0)
+
