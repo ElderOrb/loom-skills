@@ -85,6 +85,16 @@ config.def @flash_next.verification_width = 0 : index
 // Text-only composition supplies ordinary token records to shared sequence helpers.
 config.def @runner.qwen38.mixed_inputs = 0 : %value: index where [range(%value, 0, 1)]
 
+// GGML encoding of the checkpoint's dense 2560-wide rows. The architecture fixes
+// the shapes, but packagers differ in which format they pick for the same
+// tensor: the unsloth UD recipe stores the embedding, the output head and the
+// hyperconnection down-projections as Q8_0, while the agentionai AP recipe uses
+// Q6_K for those and IQ4_NL for the two output-hyperconnection matrices. Both
+// decode to the same values, so the choice only changes block strides.
+// 0 = Q8_0 (34 B / 32 values), 1 = Q6_K (210 B / 256 values).
+// Select with the "flash_next.quant_profile" key in a model.json variant "config".
+config.def @flash_next.quant_profile = 0 : %value: index where [range(%value, 0, 1)]
+
 // Default image geometry; request cohorts specialize these dimensions.
 config.def @qwen38.vision.image_height = 256 : %value: index where [range(%value, 32, 6400), multiple_of(%value, 32)]
 

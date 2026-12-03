@@ -17,6 +17,12 @@ func.decl @flash_next_q8_partial(%width: index, %token: index, %row: index, %lan
 
 func.decl @flash_next_q8_batch_partial(%width: index, %group_size: index, %batch_size: index, %first: index, %end: index, %row: index, %lane: index, %stride: index, %input: buffer, %weight: buffer) -> (vector<[%group_size]xf32>)
 
+func.decl @flash_next_q6k_partial(%width: index, %token: index, %row: index, %lane: index, %stride: index, %input: buffer, %weight: buffer) -> (f32)
+
+func.decl @flash_next_q6k_batch_partial(%width: index, %group_size: index, %batch_size: index, %first: index, %end: index, %row: index, %lane: index, %stride: index, %input: buffer, %weight: buffer) -> (vector<[%group_size]xf32>)
+
+config.decl @flash_next.quant_profile : %value: index where [range(%value, 0, 1)]
+
 func.decl @sampling_key(%value: f32, %id: i32) -> (i64)
 
 template.decl @sampling.reduce_key(%key: i64, %minimum: i1) -> (i64)
@@ -299,7 +305,16 @@ kernel.def target(@flash_next_draft_wave32) @flash_next_draft_common_head(%neura
           scf.yield %control : index
         }
         %id = index.assume %id_value [range(%id_value, 0, 248076)] : index
-        %partial = func.call @flash_next_q8_batch_partial(%width, %c4_index, %c4_index, %first, %count, %id, %lane, %stride, %input, %weight) : (index, index, index, index, index, index, index, index, buffer, buffer) -> (vector<[%c4_index]xf32>)
+        %profile = config.get @flash_next.quant_profile : index
+        %zero = index.constant 0 : index
+        %q6k = index.cmp ne, %profile, %zero : index
+        %partial = scf.if %q6k -> (vector<[%c4_index]xf32>) {
+          %q6_part = func.call @flash_next_q6k_batch_partial(%width, %c4_index, %c4_index, %first, %count, %id, %lane, %stride, %input, %weight) : (index, index, index, index, index, index, index, index, buffer, buffer) -> (vector<[%c4_index]xf32>)
+          scf.yield %q6_part : vector<[%c4_index]xf32>
+        } else {
+          %q8_part = func.call @flash_next_q8_batch_partial(%width, %c4_index, %c4_index, %first, %count, %id, %lane, %stride, %input, %weight) : (index, index, index, index, index, index, index, index, buffer, buffer) -> (vector<[%c4_index]xf32>)
+          scf.yield %q8_part : vector<[%c4_index]xf32>
+        }
         %sums = kernel.subgroup.reduce<addf> %partial : vector<[%c4_index]xf32>
         scf.if %leader {
           scf.for %ordinal = [%c0_index to %c4_index step %c1_index] unroll schedule(linear) {
@@ -360,7 +375,16 @@ kernel.def target(@flash_next_draft_wave32) @flash_next_draft_rare_head(%neural_
         %id = func.call @flash_next_draft_id(%column, %no, %carry, %record) : (index, i1, buffer, offset) -> (index)
         %width = index.constant 2560 : index
         %stride = index.constant 32 : index
-        %part = func.call @flash_next_q8_partial(%width, %token, %id, %lane, %stride, %input, %weight) : (index, index, index, index, index, buffer, buffer) -> (f32)
+        %profile = config.get @flash_next.quant_profile : index
+        %zero = index.constant 0 : index
+        %q6k = index.cmp ne, %profile, %zero : index
+        %part = scf.if %q6k -> (f32) {
+          %q6_part = func.call @flash_next_q6k_partial(%width, %token, %id, %lane, %stride, %input, %weight) : (index, index, index, index, index, buffer, buffer) -> (f32)
+          scf.yield %q6_part : f32
+        } else {
+          %q8_part = func.call @flash_next_q8_partial(%width, %token, %id, %lane, %stride, %input, %weight) : (index, index, index, index, index, buffer, buffer) -> (f32)
+          scf.yield %q8_part : f32
+        }
         %sum = kernel.subgroup.reduce<addf> %part : f32
         %c0_index = index.constant 0 : index
         %leader = index.cmp eq, %lane, %c0_index : index

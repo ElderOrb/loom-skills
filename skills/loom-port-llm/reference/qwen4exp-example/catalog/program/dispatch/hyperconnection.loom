@@ -4,6 +4,26 @@
 
 config.decl @flash_next.token_count : %value: index where [range(%value, 1, 32768)]
 
+config.decl @flash_next.quant_profile : %value: index where [range(%value, 0, 1)]
+
+// The down projection stores 320 rows of 10240 coefficients, either as Q8_0
+// (34-byte blocks, 3481600 bytes) or Q6_K (210-byte superblocks, 2688000
+// bytes). The up projection stays Q8_0 in both recipes, so only the down
+// extent follows the profile.
+func.def pure @flash_next_hc_down_bytes() -> (index) {
+  %profile = config.get @flash_next.quant_profile : index
+  %c0 = index.constant 0 : index
+  %q8_bytes = index.constant 3481600 : index
+  %q6_bytes = index.constant 2688000 : index
+  %q6k = index.cmp ne, %profile, %c0 : index
+  %bytes = scf.if %q6k -> (index) {
+    scf.yield %q6_bytes : index
+  } else {
+    scf.yield %q8_bytes : index
+  }
+  func.return %bytes : index
+}
+
 kernel.decl @hc_down_inject(%neural_enabled: i1) launch(%span: buffer, %normalized: buffer, %down_weight: buffer, %injection_weight: buffer, %lowrank: buffer, %injection: buffer)
 
 kernel.decl @hc_down_inject_q8(%neural_enabled: i1) launch(%span: buffer, %normalized: buffer, %down_weight: buffer, %injection_weight: buffer, %lowrank: buffer, %injection: buffer)
@@ -22,10 +42,11 @@ kernel.decl @hc_matrix_up(%neural_enabled: i1) launch(%span: buffer, %normalized
 
 kernel.decl @hc_normalize(%neural_enabled: i1) launch(%span: buffer, %residual: buffer, %gamma: buffer, %normalized: buffer)
 
-kernel.decl @hc_up_mix(%neural_enabled: i1) launch(%span: buffer, %normalized: buffer, %lowrank: buffer, %weight: buffer, %mixed: buffer)
+kernel.decl @hc_up_mix(%neural_enabled: i1) launch(%format: index, %span: buffer, %normalized: buffer, %lowrank: buffer, %weight: buffer, %mixed: buffer)
 
 // Attention and FFN bind different parameters to the same packed schedule.
-command.def @flash_next_hc(%neural_enabled: i1, %injection_bytes: index, %q8_injection: i1, %gamma: view<4x2560xf32>, %down_weight: view<3481600xi8>, %up_weight: view<3481600xi8>, %injection_weight: view<[%injection_bytes]xi8>) launch(%span: buffer, %residual: buffer, %injection: buffer, %mixed: buffer) {
+command.def @flash_next_hc(%neural_enabled: i1, %down_bytes: index, %injection_bytes: index, %q8_injection: i1, %gamma: view<4x2560xf32>, %down_weight: view<[%down_bytes]xi8>, %up_weight: view<3481600xi8>, %injection_weight: view<[%injection_bytes]xi8>) launch(%span: buffer, %residual: buffer, %injection: buffer, %mixed: buffer) {
+  %c0 = index.constant 0 : index
   %tokens = config.get @flash_next.token_count : index
   %residual_row_bytes = index.constant 20480 : offset
   %rank_row_bytes = index.constant 640 : offset
@@ -42,30 +63,31 @@ command.def @flash_next_hc(%neural_enabled: i1, %injection_bytes: index, %q8_inj
     %half_threshold = index.constant 4096 : index
     %use_half = index.cmp uge, %tokens, %half_threshold : index
     scf.if %use_half {
-      kernel.launch @hc_matrix_down_half[%neural_enabled](%span, %normalized, %down_weight, %lowrank) : [i1](buffer, buffer, view<3481600xi8>, buffer)
+      kernel.launch @hc_matrix_down_half[%neural_enabled](%span, %normalized, %down_weight, %lowrank) : [i1](buffer, buffer, view<[%down_bytes]xi8>, buffer)
     } else {
-      kernel.launch @hc_matrix_down[%neural_enabled](%span, %normalized, %down_weight, %lowrank) : [i1](buffer, buffer, view<3481600xi8>, buffer)
+      kernel.launch @hc_matrix_down[%neural_enabled](%span, %normalized, %down_weight, %lowrank) : [i1](buffer, buffer, view<[%down_bytes]xi8>, buffer)
     }
     scf.if %q8_injection {
-      kernel.launch @hc_inject_only_q8[%neural_enabled](%span, %normalized, %down_weight, %injection_weight, %lowrank, %injection) : [i1](buffer, buffer, view<3481600xi8>, view<[%injection_bytes]xi8>, buffer, buffer)
+      kernel.launch @hc_inject_only_q8[%neural_enabled](%span, %normalized, %down_weight, %injection_weight, %lowrank, %injection) : [i1](buffer, buffer, view<[%down_bytes]xi8>, view<[%injection_bytes]xi8>, buffer, buffer)
     } else {
-      kernel.launch @hc_inject_only[%neural_enabled](%span, %normalized, %down_weight, %injection_weight, %lowrank, %injection) : [i1](buffer, buffer, view<3481600xi8>, view<[%injection_bytes]xi8>, buffer, buffer)
+      kernel.launch @hc_inject_only[%neural_enabled](%span, %normalized, %down_weight, %injection_weight, %lowrank, %injection) : [i1](buffer, buffer, view<[%down_bytes]xi8>, view<[%injection_bytes]xi8>, buffer, buffer)
     }
     kernel.launch @hc_matrix_up[%neural_enabled](%span, %normalized, %lowrank, %up_weight, %mixed) : [i1](buffer, buffer, buffer, view<3481600xi8>, buffer)
   } else {
     scf.if %q8_injection {
-      kernel.launch @hc_down_inject_q8[%neural_enabled](%span, %normalized, %down_weight, %injection_weight, %lowrank, %injection) : [i1](buffer, buffer, view<3481600xi8>, view<[%injection_bytes]xi8>, buffer, buffer)
+      kernel.launch @hc_down_inject_q8[%neural_enabled](%span, %normalized, %down_weight, %injection_weight, %lowrank, %injection) : [i1](buffer, buffer, view<[%down_bytes]xi8>, view<[%injection_bytes]xi8>, buffer, buffer)
     } else {
-      kernel.launch @hc_down_inject[%neural_enabled](%span, %normalized, %down_weight, %injection_weight, %lowrank, %injection) : [i1](buffer, buffer, view<3481600xi8>, view<[%injection_bytes]xi8>, buffer, buffer)
+      kernel.launch @hc_down_inject[%neural_enabled](%span, %normalized, %down_weight, %injection_weight, %lowrank, %injection) : [i1](buffer, buffer, view<[%down_bytes]xi8>, view<[%injection_bytes]xi8>, buffer, buffer)
     }
-    kernel.launch @hc_up_mix[%neural_enabled](%span, %normalized, %lowrank, %up_weight, %mixed) : [i1](buffer, buffer, buffer, view<3481600xi8>, buffer)
+    kernel.launch @hc_up_mix[%neural_enabled](%c0, %span, %normalized, %lowrank, %up_weight, %mixed) : [i1](index, buffer, buffer, buffer, view<3481600xi8>, buffer)
   }
   command.return
 }
 
 command.def public @flash_next_hc_attn(%neural_enabled: i1, %layer: index) launch(%parameters: buffer, %span: buffer, %residual: buffer, %injection: buffer, %mixed: buffer) {
   %gamma = command.parameter %parameters, "blk.{}.hc_attn_norm.weight"[%layer] : view<4x2560xf32>
-  %down_weight = command.parameter %parameters, "blk.{}.hc_attn_down.weight"[%layer] : view<3481600xi8>
+  %down_bytes = func.call pure @flash_next_hc_down_bytes() : () -> (index)
+  %down_weight = command.parameter %parameters, "blk.{}.hc_attn_down.weight"[%layer] : view<[%down_bytes]xi8>
   %up_weight = command.parameter %parameters, "blk.{}.hc_attn_up.weight"[%layer] : view<3481600xi8>
   %predictor_layer = index.constant 48 : index
   %q8_injection = index.cmp eq, %layer, %predictor_layer : index
@@ -73,13 +95,14 @@ command.def public @flash_next_hc_attn(%neural_enabled: i1, %layer: index) launc
   %f32_bytes = index.constant 163840 : index
   %injection_bytes = scf.select %q8_injection, %q8_bytes, %f32_bytes : index
   %injection_weight = command.parameter %parameters, "blk.{}.hc_attn_inject.weight"[%layer] : view<[%injection_bytes]xi8>
-  command.launch @flash_next_hc[%neural_enabled, %injection_bytes, %q8_injection, %gamma, %down_weight, %up_weight, %injection_weight](%span, %residual, %injection, %mixed) : [i1, index, i1, view<4x2560xf32>, view<3481600xi8>, view<3481600xi8>, view<[%injection_bytes]xi8>](buffer, buffer, buffer, buffer)
+  command.launch @flash_next_hc[%neural_enabled, %down_bytes, %injection_bytes, %q8_injection, %gamma, %down_weight, %up_weight, %injection_weight](%span, %residual, %injection, %mixed) : [i1, index, index, i1, view<4x2560xf32>, view<[%down_bytes]xi8>, view<3481600xi8>, view<[%injection_bytes]xi8>](buffer, buffer, buffer, buffer)
   command.return
 }
 
 command.def public @flash_next_hc_ffn(%neural_enabled: i1, %layer: index) launch(%parameters: buffer, %span: buffer, %residual: buffer, %injection: buffer, %mixed: buffer) {
   %gamma = command.parameter %parameters, "blk.{}.hc_ffn_norm.weight"[%layer] : view<4x2560xf32>
-  %down_weight = command.parameter %parameters, "blk.{}.hc_ffn_down.weight"[%layer] : view<3481600xi8>
+  %down_bytes = func.call pure @flash_next_hc_down_bytes() : () -> (index)
+  %down_weight = command.parameter %parameters, "blk.{}.hc_ffn_down.weight"[%layer] : view<[%down_bytes]xi8>
   %up_weight = command.parameter %parameters, "blk.{}.hc_ffn_up.weight"[%layer] : view<3481600xi8>
   %predictor_layer = index.constant 48 : index
   %q8_injection = index.cmp eq, %layer, %predictor_layer : index
@@ -87,12 +110,13 @@ command.def public @flash_next_hc_ffn(%neural_enabled: i1, %layer: index) launch
   %f32_bytes = index.constant 163840 : index
   %injection_bytes = scf.select %q8_injection, %q8_bytes, %f32_bytes : index
   %injection_weight = command.parameter %parameters, "blk.{}.hc_ffn_inject.weight"[%layer] : view<[%injection_bytes]xi8>
-  command.launch @flash_next_hc[%neural_enabled, %injection_bytes, %q8_injection, %gamma, %down_weight, %up_weight, %injection_weight](%span, %residual, %injection, %mixed) : [i1, index, i1, view<4x2560xf32>, view<3481600xi8>, view<3481600xi8>, view<[%injection_bytes]xi8>](buffer, buffer, buffer, buffer)
+  command.launch @flash_next_hc[%neural_enabled, %down_bytes, %injection_bytes, %q8_injection, %gamma, %down_weight, %up_weight, %injection_weight](%span, %residual, %injection, %mixed) : [i1, index, index, i1, view<4x2560xf32>, view<[%down_bytes]xi8>, view<3481600xi8>, view<[%injection_bytes]xi8>](buffer, buffer, buffer, buffer)
   command.return
 }
 
-command.def @flash_next_hc_normalized(%injection_bytes: index, %q8_injection: i1, %down_weight: view<3481600xi8>, %up_weight: view<3481600xi8>, %injection_weight: view<[%injection_bytes]xi8>) launch(%span: buffer, %normalized: buffer, %injection: buffer, %mixed: buffer) {
+command.def @flash_next_hc_normalized(%down_bytes: index, %injection_bytes: index, %q8_injection: i1, %down_weight: view<[%down_bytes]xi8>, %up_weight: view<3481600xi8>, %injection_weight: view<[%injection_bytes]xi8>) launch(%span: buffer, %normalized: buffer, %injection: buffer, %mixed: buffer) {
   %neural_enabled = scalar.constant true : i1
+  %c0 = index.constant 0 : index
   %tokens = config.get @flash_next.token_count : index
   %rank_row_bytes = index.constant 640 : offset
   %rank_bytes = index.scale %tokens, %rank_row_bytes : index, offset -> offset
@@ -105,29 +129,30 @@ command.def @flash_next_hc_normalized(%injection_bytes: index, %q8_injection: i1
     %half_threshold = index.constant 4096 : index
     %use_half = index.cmp uge, %tokens, %half_threshold : index
     scf.if %use_half {
-      kernel.launch @hc_matrix_down_half[%neural_enabled](%span, %normalized, %down_weight, %lowrank) : [i1](buffer, buffer, view<3481600xi8>, buffer)
+      kernel.launch @hc_matrix_down_half[%neural_enabled](%span, %normalized, %down_weight, %lowrank) : [i1](buffer, buffer, view<[%down_bytes]xi8>, buffer)
     } else {
-      kernel.launch @hc_matrix_down[%neural_enabled](%span, %normalized, %down_weight, %lowrank) : [i1](buffer, buffer, view<3481600xi8>, buffer)
+      kernel.launch @hc_matrix_down[%neural_enabled](%span, %normalized, %down_weight, %lowrank) : [i1](buffer, buffer, view<[%down_bytes]xi8>, buffer)
     }
     scf.if %q8_injection {
-      kernel.launch @hc_inject_only_q8[%neural_enabled](%span, %normalized, %down_weight, %injection_weight, %lowrank, %injection) : [i1](buffer, buffer, view<3481600xi8>, view<[%injection_bytes]xi8>, buffer, buffer)
+      kernel.launch @hc_inject_only_q8[%neural_enabled](%span, %normalized, %down_weight, %injection_weight, %lowrank, %injection) : [i1](buffer, buffer, view<[%down_bytes]xi8>, view<[%injection_bytes]xi8>, buffer, buffer)
     } else {
-      kernel.launch @hc_inject_only[%neural_enabled](%span, %normalized, %down_weight, %injection_weight, %lowrank, %injection) : [i1](buffer, buffer, view<3481600xi8>, view<[%injection_bytes]xi8>, buffer, buffer)
+      kernel.launch @hc_inject_only[%neural_enabled](%span, %normalized, %down_weight, %injection_weight, %lowrank, %injection) : [i1](buffer, buffer, view<[%down_bytes]xi8>, view<[%injection_bytes]xi8>, buffer, buffer)
     }
     kernel.launch @hc_matrix_up[%neural_enabled](%span, %normalized, %lowrank, %up_weight, %mixed) : [i1](buffer, buffer, buffer, view<3481600xi8>, buffer)
   } else {
     scf.if %q8_injection {
-      kernel.launch @hc_down_inject_q8[%neural_enabled](%span, %normalized, %down_weight, %injection_weight, %lowrank, %injection) : [i1](buffer, buffer, view<3481600xi8>, view<[%injection_bytes]xi8>, buffer, buffer)
+      kernel.launch @hc_down_inject_q8[%neural_enabled](%span, %normalized, %down_weight, %injection_weight, %lowrank, %injection) : [i1](buffer, buffer, view<[%down_bytes]xi8>, view<[%injection_bytes]xi8>, buffer, buffer)
     } else {
-      kernel.launch @hc_down_inject[%neural_enabled](%span, %normalized, %down_weight, %injection_weight, %lowrank, %injection) : [i1](buffer, buffer, view<3481600xi8>, view<[%injection_bytes]xi8>, buffer, buffer)
+      kernel.launch @hc_down_inject[%neural_enabled](%span, %normalized, %down_weight, %injection_weight, %lowrank, %injection) : [i1](buffer, buffer, view<[%down_bytes]xi8>, view<[%injection_bytes]xi8>, buffer, buffer)
     }
-    kernel.launch @hc_up_mix[%neural_enabled](%span, %normalized, %lowrank, %up_weight, %mixed) : [i1](buffer, buffer, buffer, view<3481600xi8>, buffer)
+    kernel.launch @hc_up_mix[%neural_enabled](%c0, %span, %normalized, %lowrank, %up_weight, %mixed) : [i1](index, buffer, buffer, buffer, view<3481600xi8>, buffer)
   }
   command.return
 }
 
 command.def public @flash_next_hc_ffn_normalized(%layer: index) launch(%parameters: buffer, %span: buffer, %normalized: buffer, %injection: buffer, %mixed: buffer) {
-  %down_weight = command.parameter %parameters, "blk.{}.hc_ffn_down.weight"[%layer] : view<3481600xi8>
+  %down_bytes = func.call pure @flash_next_hc_down_bytes() : () -> (index)
+  %down_weight = command.parameter %parameters, "blk.{}.hc_ffn_down.weight"[%layer] : view<[%down_bytes]xi8>
   %up_weight = command.parameter %parameters, "blk.{}.hc_ffn_up.weight"[%layer] : view<3481600xi8>
   %predictor_layer = index.constant 48 : index
   %q8_injection = index.cmp eq, %layer, %predictor_layer : index
@@ -135,12 +160,13 @@ command.def public @flash_next_hc_ffn_normalized(%layer: index) launch(%paramete
   %f32_bytes = index.constant 163840 : index
   %injection_bytes = scf.select %q8_injection, %q8_bytes, %f32_bytes : index
   %injection_weight = command.parameter %parameters, "blk.{}.hc_ffn_inject.weight"[%layer] : view<[%injection_bytes]xi8>
-  command.launch @flash_next_hc_normalized[%injection_bytes, %q8_injection, %down_weight, %up_weight, %injection_weight](%span, %normalized, %injection, %mixed) : [index, i1, view<3481600xi8>, view<3481600xi8>, view<[%injection_bytes]xi8>](buffer, buffer, buffer, buffer)
+  command.launch @flash_next_hc_normalized[%down_bytes, %injection_bytes, %q8_injection, %down_weight, %up_weight, %injection_weight](%span, %normalized, %injection, %mixed) : [index, index, i1, view<[%down_bytes]xi8>, view<3481600xi8>, view<[%injection_bytes]xi8>](buffer, buffer, buffer, buffer)
   command.return
 }
 
 command.def public @flash_next_hc_attn_normalized(%layer: index) launch(%parameters: buffer, %span: buffer, %normalized: buffer, %injection: buffer, %mixed: buffer) {
-  %down_weight = command.parameter %parameters, "blk.{}.hc_attn_down.weight"[%layer] : view<3481600xi8>
+  %down_bytes = func.call pure @flash_next_hc_down_bytes() : () -> (index)
+  %down_weight = command.parameter %parameters, "blk.{}.hc_attn_down.weight"[%layer] : view<[%down_bytes]xi8>
   %up_weight = command.parameter %parameters, "blk.{}.hc_attn_up.weight"[%layer] : view<3481600xi8>
   %predictor_layer = index.constant 48 : index
   %q8_injection = index.cmp eq, %layer, %predictor_layer : index
@@ -148,12 +174,13 @@ command.def public @flash_next_hc_attn_normalized(%layer: index) launch(%paramet
   %f32_bytes = index.constant 163840 : index
   %injection_bytes = scf.select %q8_injection, %q8_bytes, %f32_bytes : index
   %injection_weight = command.parameter %parameters, "blk.{}.hc_attn_inject.weight"[%layer] : view<[%injection_bytes]xi8>
-  command.launch @flash_next_hc_normalized[%injection_bytes, %q8_injection, %down_weight, %up_weight, %injection_weight](%span, %normalized, %injection, %mixed) : [index, i1, view<3481600xi8>, view<3481600xi8>, view<[%injection_bytes]xi8>](buffer, buffer, buffer, buffer)
+  command.launch @flash_next_hc_normalized[%down_bytes, %injection_bytes, %q8_injection, %down_weight, %up_weight, %injection_weight](%span, %normalized, %injection, %mixed) : [index, index, i1, view<[%down_bytes]xi8>, view<3481600xi8>, view<[%injection_bytes]xi8>](buffer, buffer, buffer, buffer)
   command.return
 }
 
-command.def public @flash_next_hc_mix_normalized(%down_weight: view<3481600xi8>, %up_weight: view<3481600xi8>) launch(%span: buffer, %normalized: buffer, %mixed: buffer) {
+command.def public @flash_next_hc_mix_normalized(%down_bytes: index, %down_weight: view<[%down_bytes]xi8>, %up_weight: view<3481600xi8>) launch(%span: buffer, %normalized: buffer, %mixed: buffer) {
   %neural_enabled = scalar.constant true : i1
+  %c0 = index.constant 0 : index
   %tokens = config.get @flash_next.token_count : index
   %rank_row_bytes = index.constant 640 : offset
   %rank_bytes = index.scale %tokens, %rank_row_bytes : index, offset -> offset
@@ -161,21 +188,21 @@ command.def public @flash_next_hc_mix_normalized(%down_weight: view<3481600xi8>,
   %half_threshold = index.constant 4096 : index
   %use_half = index.cmp uge, %tokens, %half_threshold : index
   scf.if %use_half {
-    kernel.launch @hc_matrix_down_half[%neural_enabled](%span, %normalized, %down_weight, %lowrank) : [i1](buffer, buffer, view<3481600xi8>, buffer)
+    kernel.launch @hc_matrix_down_half[%neural_enabled](%span, %normalized, %down_weight, %lowrank) : [i1](buffer, buffer, view<[%down_bytes]xi8>, buffer)
   } else {
-    kernel.launch @hc_matrix_down[%neural_enabled](%span, %normalized, %down_weight, %lowrank) : [i1](buffer, buffer, view<3481600xi8>, buffer)
+    kernel.launch @hc_matrix_down[%neural_enabled](%span, %normalized, %down_weight, %lowrank) : [i1](buffer, buffer, view<[%down_bytes]xi8>, buffer)
   }
   kernel.launch @hc_matrix_up[%neural_enabled](%span, %normalized, %lowrank, %up_weight, %mixed) : [i1](buffer, buffer, buffer, view<3481600xi8>, buffer)
   command.return
 }
 
-command.def public @flash_next_hc_mix_quantized(%down_weight: view<3481600xi8>, %up_weight: view<3481600xi8>) launch(%span: buffer, %normalized: buffer, %quantized: buffer, %mixed: buffer) {
+command.def public @flash_next_hc_mix_quantized(%down_bytes: index, %down_weight: view<[%down_bytes]xi8>, %up_weight: view<3481600xi8>) launch(%span: buffer, %normalized: buffer, %quantized: buffer, %mixed: buffer) {
   %neural_enabled = scalar.constant true : i1
   %tokens = config.get @flash_next.token_count : index
   %rank_row_bytes = index.constant 640 : offset
   %rank_bytes = index.scale %tokens, %rank_row_bytes : index, offset -> offset
   %lowrank = buffer.alloca<global> align(256) %rank_bytes : buffer
-  kernel.launch @hc_matrix_down_int8(%span, %quantized, %down_weight, %lowrank) : (buffer, buffer, view<3481600xi8>, buffer)
+  kernel.launch @hc_matrix_down_int8(%span, %quantized, %down_weight, %lowrank) : (buffer, buffer, view<[%down_bytes]xi8>, buffer)
   kernel.launch @hc_matrix_up[%neural_enabled](%span, %normalized, %lowrank, %up_weight, %mixed) : [i1](buffer, buffer, buffer, view<3481600xi8>, buffer)
   command.return
 }

@@ -8,6 +8,10 @@ amdgpu.target<gfx11-generic> @flash_next_hc_matrix_wave32 {subgroup_size = 32}
 
 func.decl @flash_next_token_count(%epoch: buffer, %capacity: index) -> (index)
 
+func.decl @ggml_q6_k_load_chunk16(%weight: buffer, %row_origin: offset, %block: index, %group: index, %half: index) -> (vector<16xi8>, f32, f32)
+
+config.decl @flash_next.quant_profile : %value: index where [range(%value, 0, 1)]
+
 template.decl @tensor.matrix.store_bf16_wave32(%remaining_rows: index, %outputs: index, %fragment_row: index, %result_column: index, %result: vector<8xf32>, %output_view: view<[%remaining_rows]x[%outputs]xbf16>)
 
 // The 24 KiB operand store is reused by the bounded gate transpose after the
@@ -49,6 +53,82 @@ func.def inline @hc_up_stage_fragment(%stage: buffer, %block_row: index, %lane: 
   %second = vector.load %view[%row, %column1] : view<384x32xi16> -> vector<8xi16>
   %values = vector.concat<0> %first, %second : vector<8xi16>, vector<8xi16> -> vector<16xi16>
   func.return %values : vector<16xi16>
+}
+
+// Decodes the 16 K-contiguous coefficients one lane contributes to a K64
+// panel stage, in the format the profile selected. Both storage formats keep
+// their block geometry inside this helper, so the two down-projection kernels
+// below never branch on format: their staging, MMA and publication stay
+// identical for Q8_0 and Q6_K.
+//
+// Q8_0 stores 32 values per 34-byte block, so a K64 stage is two whole blocks
+// and `segment` (0..3) selects a 16-value half within one of them.
+//
+// Q6_K stores 256 values per 210-byte superblock. A K64 stage is a quarter of
+// one superblock, so the flat 16-value chunk ordinal addresses a superblock,
+// a 32-value group inside it, and one half of that group. Q6_K codes are
+// signed i8 and their half-scale already carries the F16 block factor, so the
+// product needs no bias term.
+//
+// The i8 code times the F16 scale is exact in F32 (at most 17 significand
+// bits), so returning F32 and rounding once downstream reproduces the original
+// F16 multiply bit for bit while keeping Q6_K arithmetic unrounded.
+func.def inline @hc_down_decode_chunk(%profile: index, %weight: buffer, %row_origin: offset, %stage: index, %segment: index) -> (vector<16xf32>) {
+  %c0 = index.constant 0 : index
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %q8_pair_bytes = index.constant 68 : offset
+  %q8_block_bytes = index.constant 34 : offset
+  %q8_segment_bytes = index.constant 16 : offset
+  %q6k = index.cmp ne, %profile, %c0 : index
+  %values = scf.if %q6k -> (vector<16xf32>) {
+    %chunk = index.madd %stage, %c4, %segment : index
+    %superblock = index.div %chunk, %c16 : index
+    %within = index.rem %chunk, %c16 : index
+    %group = index.div %within, %c2 : index
+    %half = index.rem %within, %c2 : index
+    %codes, %scale, %bias = func.call @ggml_q6_k_load_chunk16(%weight, %row_origin, %superblock, %group, %half) : (buffer, offset, index, index, index) -> (vector<16xi8>, f32, f32)
+    %wide = vector.sitofp %codes : vector<16xi8> to vector<16xf32>
+    %factor = vector.splat %scale : vector<16xf32>
+    %scaled = vector.mulf %wide, %factor : vector<16xf32>
+    scf.yield %scaled : vector<16xf32>
+  } else {
+    %half_block = index.div %segment, %c2 : index
+    %within_block = index.rem %segment, %c2 : index
+    %pair_delta = index.scale %stage, %q8_pair_bytes : index, offset -> offset
+    %block_delta = index.scale %half_block, %q8_block_bytes : index, offset -> offset
+    %segment_delta = index.scale %within_block, %q8_segment_bytes : index, offset -> offset
+    %pair_origin = index.add %row_origin, %pair_delta : offset
+    %block_origin = index.add %pair_origin, %block_delta : offset
+    %code_origin = index.add %block_origin, %segment_delta : offset
+    %scale_view = buffer.view %weight[%block_origin] : buffer -> view<1xf16>
+    %code_view = buffer.view %weight[%code_origin] : buffer -> view<16xi8>
+    %half_scale = view.load %scale_view[%c0] : view<1xf16> -> f16
+    %codes = vector.load %code_view[%c0] : view<16xi8> -> vector<16xi8>
+    %wide = vector.sitofp %codes : vector<16xi8> to vector<16xf32>
+    %factor_value = scalar.extf %half_scale : f16 to f32
+    %factor = vector.splat %factor_value : vector<16xf32>
+    %scaled = vector.mulf %wide, %factor : vector<16xf32>
+    scf.yield %scaled : vector<16xf32>
+  }
+  func.return %values : vector<16xf32>
+}
+
+// The weight row stride follows the same profile: a Q8_0 row of 10240 values
+// is 320 blocks, a Q6_K row is 40 superblocks.
+func.def inline @hc_down_row_bytes(%profile: index) -> (offset) {
+  %c0 = index.constant 0 : index
+  %q8_row_bytes = index.constant 10880 : offset
+  %q6_row_bytes = index.constant 8400 : offset
+  %q6k = index.cmp ne, %profile, %c0 : index
+  %bytes = scf.if %q6k -> (offset) {
+    scf.yield %q6_row_bytes : offset
+  } else {
+    scf.yield %q8_row_bytes : offset
+  }
+  func.return %bytes : offset
 }
 
 // Whole-block producers share 256 original weight rows across 128 tokens.
@@ -281,11 +361,9 @@ kernel.def target(@flash_next_hc_matrix_wave32) @hc_matrix_down(%neural_enabled:
   %outputs = index.constant 320 : index
   %origin = index.constant 0 : offset
   %stage_bytes = index.constant 9216 : offset
-  %row_bytes = index.constant 10880 : offset
-  %pair_bytes = index.constant 68 : offset
-  %block_bytes = index.constant 34 : offset
-  %scale_bytes = index.constant 2 : offset
   %segment_bytes = index.constant 16 : offset
+  %profile = config.get @flash_next.quant_profile : index
+  %row_bytes = func.call @hc_down_row_bytes(%profile) : (index) -> (offset)
   %group = kernel.workgroup.id<x> : index
   %batch = kernel.workgroup.id<y> : index
   %first = index.mul %batch, %tile : index
@@ -318,28 +396,12 @@ kernel.def target(@flash_next_hc_matrix_wave32) @hc_matrix_down(%neural_enabled:
     %local_channel = index.madd %row_group, %c8, %within_group : index
     %segment_group = index.div %workitem, %c8 : index
     %segment = index.rem %segment_group, %c4 : index
-    %block = index.div %segment, %c2 : index
-    %within_block = index.rem %segment, %c2 : index
     %local_weight_k = index.mul %segment, %c16 : index
     %channel = index.add %channel_base, %local_channel : index
     %row_origin = index.scale %channel, %row_bytes : index, offset -> offset
-    %block_delta = index.scale %block, %block_bytes : index, offset -> offset
-    %segment_delta = index.scale %within_block, %segment_bytes : index, offset -> offset
-    %code_delta = index.add %segment_delta, %scale_bytes : offset
     %high_result, %low_result = scf.for %stage = [%c0 to %stages step %c1](%high_accumulators = %initial : vector<2x8xf32>, %low_accumulators = %initial : vector<2x8xf32>) -> (vector<2x8xf32>, vector<2x8xf32>) pipeline(%c2) {
       %input_k = index.mul %stage, %tile : index
-      %pair_delta = index.scale %stage, %pair_bytes : index, offset -> offset
-      %pair_origin = index.add %row_origin, %pair_delta : offset
-      %block_origin = index.add %pair_origin, %block_delta : offset
-      %code_origin = index.add %block_origin, %code_delta : offset
-      %scale_view = buffer.view %weight[%block_origin] : buffer -> view<1xf16>
-      %code_view = buffer.view %weight[%code_origin] : buffer -> view<16xi8>
-      %half_scale = view.load %scale_view[%c0] : view<1xf16> -> f16
-      %codes = vector.load %code_view[%c0] : view<16xi8> -> vector<16xi8>
-      %scale_value = scalar.extf %half_scale : f16 to f32
-      %scale = vector.splat %scale_value : vector<16xf32>
-      %integer_values = vector.sitofp %codes : vector<16xi8> to vector<16xf32>
-      %values = vector.mulf %integer_values, %scale : vector<16xf32>
+      %values = func.call @hc_down_decode_chunk(%profile, %weight, %row_origin, %stage, %segment) : (index, buffer, offset, index, index) -> (vector<16xf32>)
       %high = vector.fptrunc %values : vector<16xf32> to vector<16xbf16>
       %high_wide = vector.extf %high : vector<16xbf16> to vector<16xf32>
       %residual = vector.subf %values, %high_wide : vector<16xf32>
@@ -457,11 +519,9 @@ kernel.def target(@flash_next_hc_matrix_wave32) @hc_matrix_down_half(%neural_ena
   %weight_stage_bytes = index.constant 9216 : offset
   %stage_row_bytes = index.constant 144 : offset
   %input_stage_bytes = index.scale %tile_rows, %stage_row_bytes : index, offset -> offset
-  %row_bytes = index.constant 10880 : offset
-  %pair_bytes = index.constant 68 : offset
-  %block_bytes = index.constant 34 : offset
-  %scale_bytes = index.constant 2 : offset
   %segment_bytes = index.constant 16 : offset
+  %profile = config.get @flash_next.quant_profile : index
+  %row_bytes = func.call @hc_down_row_bytes(%profile) : (index) -> (offset)
   %per_wave_rows = index.div %tile_rows, %c4 : index
   %fragment_count = index.div %tile_rows, %c32 : index
   %input_rounds = index.div %tile_rows, %c64 : index
@@ -493,28 +553,14 @@ kernel.def target(@flash_next_hc_matrix_wave32) @hc_matrix_down_half(%neural_ena
     %local_channel = index.madd %row_group, %c8, %within_group : index
     %segment_group = index.div %workitem, %c8 : index
     %segment = index.rem %segment_group, %c4 : index
-    %block = index.div %segment, %c2 : index
-    %within_block = index.rem %segment, %c2 : index
     %local_k = index.mul %segment, %c16 : index
     %channel = index.add %channel_base, %local_channel : index
     %row_origin = index.scale %channel, %row_bytes : index, offset -> offset
-    %block_delta = index.scale %block, %block_bytes : index, offset -> offset
-    %segment_delta = index.scale %within_block, %segment_bytes : index, offset -> offset
-    %code_delta = index.add %segment_delta, %scale_bytes : offset
     %contracted = scf.for %stage = [%c0 to %stages step %c1](%accumulators = %initial : vector<[%fragment_count]x8xf32>) -> (vector<[%fragment_count]x8xf32>) pipeline(%c2) {
       %input_k = index.mul %stage, %c64 : index
-      %pair_delta = index.scale %stage, %pair_bytes : index, offset -> offset
-      %pair_origin = index.add %row_origin, %pair_delta : offset
-      %block_origin = index.add %pair_origin, %block_delta : offset
-      %code_origin = index.add %block_origin, %code_delta : offset
-      %scale_view = buffer.view %weight[%block_origin] : buffer -> view<1xf16>
-      %code_view = buffer.view %weight[%code_origin] : buffer -> view<16xi8>
-      %half_scale = view.load %scale_view[%c0] : view<1xf16> -> f16
-      %codes = vector.load %code_view[%c0] : view<16xi8> -> vector<16xi8>
-      %half_codes = vector.sitofp %codes : vector<16xi8> to vector<16xf16>
-      %scales = vector.splat %half_scale : vector<16xf16>
-      %values = vector.mulf %half_codes, %scales : vector<16xf16>
-      vector.store %values, %weight_view_stage[%local_channel, %local_k] : vector<16xf16>, view<64x72xf16>
+      %values = func.call @hc_down_decode_chunk(%profile, %weight, %row_origin, %stage, %segment) : (index, buffer, offset, index, index) -> (vector<16xf32>)
+      %narrow = vector.fptrunc %values : vector<16xf32> to vector<16xf16>
+      vector.store %narrow, %weight_view_stage[%local_channel, %local_k] : vector<16xf16>, view<64x72xf16>
       scf.for %round = [%c0 to %input_rounds step %c1] unroll schedule(linear) {
         %local_row = index.madd %round, %c64, %local_channel : index
         %token = index.add %first, %local_row : index

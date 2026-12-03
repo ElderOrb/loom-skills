@@ -16,6 +16,12 @@ kernel.decl @flash_next_map_tokens(%neural_enabled: i1) launch(%epoch: buffer, %
 
 kernel.decl @flash_next_embedding_q8_0() launch(%epoch: buffer, %ids: buffer, %weight: buffer, %residual: buffer)
 
+kernel.decl @flash_next_embedding_q6k() launch(%epoch: buffer, %ids: buffer, %weight: buffer, %residual: buffer)
+
+config.decl @flash_next.quant_profile : %value: index where [range(%value, 0, 1)]
+
+func.decl pure @flash_next_hc_down_bytes() -> (index)
+
 command.decl @flash_next_ple_residual(%workload_count: index, %layer: index, %token_history_origin: offset, %convolution_history_origin: offset) launch(%parameters: buffer, %span: buffer, %mapping: buffer, %origins: buffer, %tokens: buffer, %residual: buffer, %arena: buffer, %output: buffer, %capture: buffer, %staging: buffer)
 
 command.decl @flash_next_qsa_residual(%workload_count: index, %layer: index, %key_origin: offset, %value_origin: offset, %index_origin: offset, %tail_origin: offset, %mixed_inputs: index) launch(%parameters: buffer, %span: buffer, %mapping: buffer, %residual: buffer, %rows: buffer, %arena: buffer, %working: buffer, %output: buffer, %capture: buffer, %inputs: buffer)
@@ -40,8 +46,16 @@ command.def public @flash_next_body_unfused() launch(%parameters: buffer, %resid
   %mapping_bytes = index.scale %tokens, %mapping_stride : index, offset -> offset
   %mapping = buffer.alloca<global> align(16) %mapping_bytes : buffer
   kernel.launch @flash_next_map_tokens[%neural_enabled](%epoch, %mapping) : [i1](buffer, buffer)
-  %embedding = command.parameter %parameters, "token_embd.weight" : view<675430400xi8>
-  kernel.launch @flash_next_embedding_q8_0(%epoch, %input_tokens, %embedding, %residual) : (buffer, buffer, view<675430400xi8>, buffer)
+  %embedding_profile = config.get @flash_next.quant_profile : index
+  %embedding_zero = index.constant 0 : index
+  %embedding_q6k = index.cmp ne, %embedding_profile, %embedding_zero : index
+  scf.if %embedding_q6k {
+    %embedding_q6k_weight = command.parameter %parameters, "token_embd.weight" : view<521472000xi8>
+    kernel.launch @flash_next_embedding_q6k(%epoch, %input_tokens, %embedding_q6k_weight, %residual) : (buffer, buffer, view<521472000xi8>, buffer)
+  } else {
+    %embedding = command.parameter %parameters, "token_embd.weight" : view<675430400xi8>
+    kernel.launch @flash_next_embedding_q8_0(%epoch, %input_tokens, %embedding, %residual) : (buffer, buffer, view<675430400xi8>, buffer)
+  }
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
   %c3 = index.constant 3 : index
@@ -150,8 +164,16 @@ command.def public @flash_next_body_normalized(%outputs_only: i1) launch(%parame
   %mapping_bytes = index.scale %tokens, %mapping_stride : index, offset -> offset
   %mapping = buffer.alloca<global> align(16) %mapping_bytes : buffer
   kernel.launch @flash_next_map_tokens[%neural_enabled](%epoch, %mapping) : [i1](buffer, buffer)
-  %embedding = command.parameter %parameters, "token_embd.weight" : view<675430400xi8>
-  kernel.launch @flash_next_embedding_q8_0(%epoch, %input_tokens, %embedding, %residual) : (buffer, buffer, view<675430400xi8>, buffer)
+  %embedding_profile = config.get @flash_next.quant_profile : index
+  %embedding_zero = index.constant 0 : index
+  %embedding_q6k = index.cmp ne, %embedding_profile, %embedding_zero : index
+  scf.if %embedding_q6k {
+    %embedding_q6k_weight = command.parameter %parameters, "token_embd.weight" : view<521472000xi8>
+    kernel.launch @flash_next_embedding_q6k(%epoch, %input_tokens, %embedding_q6k_weight, %residual) : (buffer, buffer, view<521472000xi8>, buffer)
+  } else {
+    %embedding = command.parameter %parameters, "token_embd.weight" : view<675430400xi8>
+    kernel.launch @flash_next_embedding_q8_0(%epoch, %input_tokens, %embedding, %residual) : (buffer, buffer, view<675430400xi8>, buffer)
+  }
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
   %c3 = index.constant 3 : index
@@ -293,7 +315,7 @@ kernel.decl @hc_normalize_inject() launch(%span: buffer, %residual: buffer, %gam
 
 kernel.decl @hc_combine_normalize_inject() launch(%span: buffer, %residual: buffer, %projected: buffer, %injection: buffer, %gamma: buffer, %output: buffer, %normalized: buffer, %weight: buffer, %next_injection: buffer)
 
-command.decl @flash_next_hc_mix_normalized(%down_weight: view<3481600xi8>, %up_weight: view<3481600xi8>) launch(%span: buffer, %normalized: buffer, %mixed: buffer)
+command.decl @flash_next_hc_mix_normalized(%down_bytes: index, %down_weight: view<[%down_bytes]xi8>, %up_weight: view<3481600xi8>) launch(%span: buffer, %normalized: buffer, %mixed: buffer)
 
 command.def public @flash_next_body_injection_fused(%outputs_only: i1) launch(%parameters: buffer, %residual: buffer, %epoch: buffer, %rows: buffer, %state: buffer, %input_tokens: buffer, %capture: buffer) {
   %neural_enabled = scalar.constant true : i1
@@ -315,8 +337,16 @@ command.def public @flash_next_body_injection_fused(%outputs_only: i1) launch(%p
   %mapping_bytes = index.scale %tokens, %mapping_stride : index, offset -> offset
   %mapping = buffer.alloca<global> align(16) %mapping_bytes : buffer
   kernel.launch @flash_next_map_tokens[%neural_enabled](%epoch, %mapping) : [i1](buffer, buffer)
-  %embedding = command.parameter %parameters, "token_embd.weight" : view<675430400xi8>
-  kernel.launch @flash_next_embedding_q8_0(%epoch, %input_tokens, %embedding, %residual) : (buffer, buffer, view<675430400xi8>, buffer)
+  %embedding_profile = config.get @flash_next.quant_profile : index
+  %embedding_zero = index.constant 0 : index
+  %embedding_q6k = index.cmp ne, %embedding_profile, %embedding_zero : index
+  scf.if %embedding_q6k {
+    %embedding_q6k_weight = command.parameter %parameters, "token_embd.weight" : view<521472000xi8>
+    kernel.launch @flash_next_embedding_q6k(%epoch, %input_tokens, %embedding_q6k_weight, %residual) : (buffer, buffer, view<521472000xi8>, buffer)
+  } else {
+    %embedding = command.parameter %parameters, "token_embd.weight" : view<675430400xi8>
+    kernel.launch @flash_next_embedding_q8_0(%epoch, %input_tokens, %embedding, %residual) : (buffer, buffer, view<675430400xi8>, buffer)
+  }
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
   %c3 = index.constant 3 : index
@@ -338,31 +368,32 @@ command.def public @flash_next_body_injection_fused(%outputs_only: i1) launch(%p
   %initial_normalized = buffer.alloca<global> align(256) %activation_bytes : buffer
   %initial_injection = buffer.alloca<global> align(256) %injection_bytes : buffer
   %initial_gamma = command.parameter %parameters, "blk.{}.hc_attn_norm.weight"[%c0] : view<4x2560xf32>
-  %initial_down = command.parameter %parameters, "blk.{}.hc_attn_down.weight"[%c0] : view<3481600xi8>
+  %down_bytes = func.call pure @flash_next_hc_down_bytes() : () -> (index)
+  %initial_down = command.parameter %parameters, "blk.{}.hc_attn_down.weight"[%c0] : view<[%down_bytes]xi8>
   %initial_up = command.parameter %parameters, "blk.{}.hc_attn_up.weight"[%c0] : view<3481600xi8>
   %initial_weight = command.parameter %parameters, "blk.{}.hc_attn_inject.weight"[%c0] : view<4x10240xf32>
   kernel.launch @hc_normalize_inject(%epoch, %residual, %initial_gamma, %initial_normalized, %initial_weight, %initial_injection) : (buffer, buffer, view<4x2560xf32>, buffer, view<4x10240xf32>, buffer)
-  %final, %final_normalized, %final_injection, %final_down, %final_up = scf.for %layer = [%c0 to %layers step %c1](%current = %residual : buffer, %current_normalized = %initial_normalized : buffer, %current_injection = %initial_injection : buffer, %current_down = %initial_down : view<3481600xi8>, %current_up = %initial_up : view<3481600xi8>) -> (buffer, buffer, buffer, view<3481600xi8>, view<3481600xi8>) unroll {
+  %final, %final_normalized, %final_injection, %final_down, %final_up = scf.for %layer = [%c0 to %layers step %c1](%current = %residual : buffer, %current_normalized = %initial_normalized : buffer, %current_injection = %initial_injection : buffer, %current_down = %initial_down : view<[%down_bytes]xi8>, %current_up = %initial_up : view<3481600xi8>) -> (buffer, buffer, buffer, view<[%down_bytes]xi8>, view<3481600xi8>) unroll {
     %has_ple = index.cmp eq, %layer, %c1 : index
-    %input, %input_normalized, %attention_injection, %attention_down, %attention_up = scf.if %has_ple -> (buffer, buffer, buffer, view<3481600xi8>, view<3481600xi8>) {
+    %input, %input_normalized, %attention_injection, %attention_down, %attention_up = scf.if %has_ple -> (buffer, buffer, buffer, view<[%down_bytes]xi8>, view<3481600xi8>) {
       %ple = buffer.alloca<global> align(256) %activation_bytes : buffer
       command.launch @flash_next_ple_residual[%workload_count, %layer, %token_history, %conv_history](%parameters, %epoch, %mapping, %rows, %input_tokens, %current, %state, %ple, %capture, %residual) : [index, index, offset, offset](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
       %ple_normalized = buffer.alloca<global> align(256) %activation_bytes : buffer
       %ple_injection = buffer.alloca<global> align(256) %injection_bytes : buffer
       %ple_gamma = command.parameter %parameters, "blk.{}.hc_attn_norm.weight"[%layer] : view<4x2560xf32>
-      %ple_down = command.parameter %parameters, "blk.{}.hc_attn_down.weight"[%layer] : view<3481600xi8>
+      %ple_down = command.parameter %parameters, "blk.{}.hc_attn_down.weight"[%layer] : view<[%down_bytes]xi8>
       %ple_up = command.parameter %parameters, "blk.{}.hc_attn_up.weight"[%layer] : view<3481600xi8>
       %ple_weight = command.parameter %parameters, "blk.{}.hc_attn_inject.weight"[%layer] : view<4x10240xf32>
       kernel.launch @hc_normalize_inject(%epoch, %ple, %ple_gamma, %ple_normalized, %ple_weight, %ple_injection) : (buffer, buffer, view<4x2560xf32>, buffer, view<4x10240xf32>, buffer)
-      scf.yield %ple, %ple_normalized, %ple_injection, %ple_down, %ple_up : buffer, buffer, buffer, view<3481600xi8>, view<3481600xi8>
+      scf.yield %ple, %ple_normalized, %ple_injection, %ple_down, %ple_up : buffer, buffer, buffer, view<[%down_bytes]xi8>, view<3481600xi8>
     } else {
-      scf.yield %current, %current_normalized, %current_injection, %current_down, %current_up : buffer, buffer, buffer, view<3481600xi8>, view<3481600xi8>
+      scf.yield %current, %current_normalized, %current_injection, %current_down, %current_up : buffer, buffer, buffer, view<[%down_bytes]xi8>, view<3481600xi8>
     }
     %attention_mixed = buffer.alloca<global> align(256) %hidden_bytes : buffer
-    command.launch @flash_next_hc_mix_normalized[%attention_down, %attention_up](%epoch, %input_normalized, %attention_mixed) : [view<3481600xi8>, view<3481600xi8>](buffer, buffer, buffer)
+    command.launch @flash_next_hc_mix_normalized[%down_bytes, %attention_down, %attention_up](%epoch, %input_normalized, %attention_mixed) : [index, view<[%down_bytes]xi8>, view<3481600xi8>](buffer, buffer, buffer)
     %is_last = index.cmp eq, %layer, %last_layer : index
     %finish = scalar.andi %outputs_only, %is_last : i1
-    %finished, %finished_normalized, %finished_injection, %finished_down, %finished_up = scf.if %finish -> (buffer, buffer, buffer, view<3481600xi8>, view<3481600xi8>) {
+    %finished, %finished_normalized, %finished_injection, %finished_down, %finished_up = scf.if %finish -> (buffer, buffer, buffer, view<[%down_bytes]xi8>, view<3481600xi8>) {
       %ordinal = index.div %layer, %c4 : index
       %key_origin = index.scale %ordinal, %main_plane_bytes : index, offset -> offset
       %value_origin = index.add %key_origin, %value_tile_offset : offset
@@ -371,7 +402,7 @@ command.def public @flash_next_body_injection_fused(%outputs_only: i1) launch(%p
       %tail_relative = index.scale %ordinal, %tail_stride : index, offset -> offset
       %tail_origin = index.add %tail_base, %tail_relative : offset
       command.launch @flash_next_finish_output[%workload_count, %layer, %key_origin, %value_origin, %index_origin, %tail_origin](%parameters, %epoch, %mapping, %rows, %state, %input, %attention_mixed, %attention_injection, %residual, %capture, %input_tokens) : [index, index, offset, offset, offset, offset](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
-      scf.yield %residual, %input_normalized, %attention_injection, %attention_down, %attention_up : buffer, buffer, buffer, view<3481600xi8>, view<3481600xi8>
+      scf.yield %residual, %input_normalized, %attention_injection, %attention_down, %attention_up : buffer, buffer, buffer, view<[%down_bytes]xi8>, view<3481600xi8>
     } else {
       %projected = buffer.alloca<global> align(256) %hidden_bytes : buffer
       %ordinal = index.div %layer, %c4 : index
@@ -394,12 +425,12 @@ command.def public @flash_next_body_injection_fused(%outputs_only: i1) launch(%p
       %ffn_normalized = buffer.alloca<global> align(256) %activation_bytes : buffer
       %ffn_injection = buffer.alloca<global> align(256) %injection_bytes : buffer
       %ffn_gamma = command.parameter %parameters, "blk.{}.hc_ffn_norm.weight"[%layer] : view<4x2560xf32>
-      %ffn_down = command.parameter %parameters, "blk.{}.hc_ffn_down.weight"[%layer] : view<3481600xi8>
+      %ffn_down = command.parameter %parameters, "blk.{}.hc_ffn_down.weight"[%layer] : view<[%down_bytes]xi8>
       %ffn_up = command.parameter %parameters, "blk.{}.hc_ffn_up.weight"[%layer] : view<3481600xi8>
       %ffn_weight = command.parameter %parameters, "blk.{}.hc_ffn_inject.weight"[%layer] : view<4x10240xf32>
       kernel.launch @hc_combine_normalize_inject(%epoch, %input, %projected, %attention_injection, %ffn_gamma, %attention, %ffn_normalized, %ffn_weight, %ffn_injection) : (buffer, buffer, buffer, buffer, view<4x2560xf32>, buffer, buffer, view<4x10240xf32>, buffer)
       %ffn_mixed = buffer.alloca<global> align(256) %hidden_bytes : buffer
-      command.launch @flash_next_hc_mix_normalized[%ffn_down, %ffn_up](%epoch, %ffn_normalized, %ffn_mixed) : [view<3481600xi8>, view<3481600xi8>](buffer, buffer, buffer)
+      command.launch @flash_next_hc_mix_normalized[%down_bytes, %ffn_down, %ffn_up](%epoch, %ffn_normalized, %ffn_mixed) : [index, view<[%down_bytes]xi8>, view<3481600xi8>](buffer, buffer, buffer)
       %ids = buffer.alloca<global> align(256) %selection_bytes : buffer
       %weights = buffer.alloca<global> align(256) %selection_bytes : buffer
       %shared_gate = buffer.alloca<global> align(256) %gate_bytes : buffer
@@ -415,25 +446,25 @@ command.def public @flash_next_body_injection_fused(%outputs_only: i1) launch(%p
       }
       %before_ple = index.cmp eq, %layer, %c0 : index
       %separate = scalar.ori %before_ple, %last : i1
-      %next_normalized, %next_injection, %next_down, %next_up = scf.if %separate -> (buffer, buffer, view<3481600xi8>, view<3481600xi8>) {
+      %next_normalized, %next_injection, %next_down, %next_up = scf.if %separate -> (buffer, buffer, view<[%down_bytes]xi8>, view<3481600xi8>) {
         kernel.launch @hc_combine[%neural_enabled](%epoch, %attention, %branch, %ffn_injection, %output) : [i1](buffer, buffer, buffer, buffer, buffer)
         // PLE replaces this value before use; the final head gathers its own
         // rows. Neither boundary consumes an early normalized publication.
-        scf.yield %input_normalized, %attention_injection, %attention_down, %attention_up : buffer, buffer, view<3481600xi8>, view<3481600xi8>
+        scf.yield %input_normalized, %attention_injection, %attention_down, %attention_up : buffer, buffer, view<[%down_bytes]xi8>, view<3481600xi8>
       } else {
         %next_layer = index.add %layer, %c1 : index
         %next_gamma = command.parameter %parameters, "blk.{}.hc_attn_norm.weight"[%next_layer] : view<4x2560xf32>
         %next = buffer.alloca<global> align(256) %activation_bytes : buffer
         %injection = buffer.alloca<global> align(256) %injection_bytes : buffer
-        %down_weight = command.parameter %parameters, "blk.{}.hc_attn_down.weight"[%next_layer] : view<3481600xi8>
+        %down_weight = command.parameter %parameters, "blk.{}.hc_attn_down.weight"[%next_layer] : view<[%down_bytes]xi8>
         %up_weight = command.parameter %parameters, "blk.{}.hc_attn_up.weight"[%next_layer] : view<3481600xi8>
         %next_weight = command.parameter %parameters, "blk.{}.hc_attn_inject.weight"[%next_layer] : view<4x10240xf32>
         kernel.launch @hc_combine_normalize_inject(%epoch, %attention, %branch, %ffn_injection, %next_gamma, %output, %next, %next_weight, %injection) : (buffer, buffer, buffer, buffer, view<4x2560xf32>, buffer, buffer, view<4x10240xf32>, buffer)
-        scf.yield %next, %injection, %down_weight, %up_weight : buffer, buffer, view<3481600xi8>, view<3481600xi8>
+        scf.yield %next, %injection, %down_weight, %up_weight : buffer, buffer, view<[%down_bytes]xi8>, view<3481600xi8>
       }
-      scf.yield %output, %next_normalized, %next_injection, %next_down, %next_up : buffer, buffer, buffer, view<3481600xi8>, view<3481600xi8>
+      scf.yield %output, %next_normalized, %next_injection, %next_down, %next_up : buffer, buffer, buffer, view<[%down_bytes]xi8>, view<3481600xi8>
     }
-    scf.yield %finished, %finished_normalized, %finished_injection, %finished_down, %finished_up : buffer, buffer, buffer, view<3481600xi8>, view<3481600xi8>
+    scf.yield %finished, %finished_normalized, %finished_injection, %finished_down, %finished_up : buffer, buffer, buffer, view<[%down_bytes]xi8>, view<3481600xi8>
   }
   command.return
 }
@@ -442,7 +473,7 @@ kernel.decl @hc_normalize_inject_int8() launch(%span: buffer, %residual: buffer,
 
 kernel.decl @hc_combine_normalize_inject_int8() launch(%span: buffer, %residual: buffer, %projected: buffer, %injection: buffer, %gamma: buffer, %output: buffer, %normalized: buffer, %weight: buffer, %next_injection: buffer, %quantized: buffer)
 
-command.decl @flash_next_hc_mix_quantized(%down_weight: view<3481600xi8>, %up_weight: view<3481600xi8>) launch(%span: buffer, %normalized: buffer, %quantized: buffer, %mixed: buffer)
+command.decl @flash_next_hc_mix_quantized(%down_bytes: index, %down_weight: view<[%down_bytes]xi8>, %up_weight: view<3481600xi8>) launch(%span: buffer, %normalized: buffer, %quantized: buffer, %mixed: buffer)
 
 command.def public @flash_next_body_quant_injection(%outputs_only: i1) launch(%parameters: buffer, %residual: buffer, %epoch: buffer, %rows: buffer, %state: buffer, %input_tokens: buffer, %capture: buffer) {
   %neural_enabled = scalar.constant true : i1
@@ -470,8 +501,16 @@ command.def public @flash_next_body_quant_injection(%outputs_only: i1) launch(%p
   %mapping_bytes = index.scale %tokens, %mapping_stride : index, offset -> offset
   %mapping = buffer.alloca<global> align(16) %mapping_bytes : buffer
   kernel.launch @flash_next_map_tokens[%neural_enabled](%epoch, %mapping) : [i1](buffer, buffer)
-  %embedding = command.parameter %parameters, "token_embd.weight" : view<675430400xi8>
-  kernel.launch @flash_next_embedding_q8_0(%epoch, %input_tokens, %embedding, %residual) : (buffer, buffer, view<675430400xi8>, buffer)
+  %embedding_profile = config.get @flash_next.quant_profile : index
+  %embedding_zero = index.constant 0 : index
+  %embedding_q6k = index.cmp ne, %embedding_profile, %embedding_zero : index
+  scf.if %embedding_q6k {
+    %embedding_q6k_weight = command.parameter %parameters, "token_embd.weight" : view<521472000xi8>
+    kernel.launch @flash_next_embedding_q6k(%epoch, %input_tokens, %embedding_q6k_weight, %residual) : (buffer, buffer, view<521472000xi8>, buffer)
+  } else {
+    %embedding = command.parameter %parameters, "token_embd.weight" : view<675430400xi8>
+    kernel.launch @flash_next_embedding_q8_0(%epoch, %input_tokens, %embedding, %residual) : (buffer, buffer, view<675430400xi8>, buffer)
+  }
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
   %c3 = index.constant 3 : index
@@ -494,32 +533,33 @@ command.def public @flash_next_body_quant_injection(%outputs_only: i1) launch(%p
   %initial_quantized = buffer.alloca<global> align(256) %quantized_bytes : buffer
   %initial_injection = buffer.alloca<global> align(256) %injection_bytes : buffer
   %initial_gamma = command.parameter %parameters, "blk.{}.hc_attn_norm.weight"[%c0] : view<4x2560xf32>
-  %initial_down = command.parameter %parameters, "blk.{}.hc_attn_down.weight"[%c0] : view<3481600xi8>
+  %down_bytes = func.call pure @flash_next_hc_down_bytes() : () -> (index)
+  %initial_down = command.parameter %parameters, "blk.{}.hc_attn_down.weight"[%c0] : view<[%down_bytes]xi8>
   %initial_up = command.parameter %parameters, "blk.{}.hc_attn_up.weight"[%c0] : view<3481600xi8>
   %initial_weight = command.parameter %parameters, "blk.{}.hc_attn_inject.weight"[%c0] : view<4x10240xf32>
   kernel.launch @hc_normalize_inject_int8(%epoch, %residual, %initial_gamma, %initial_normalized, %initial_weight, %initial_injection, %initial_quantized) : (buffer, buffer, view<4x2560xf32>, buffer, view<4x10240xf32>, buffer, buffer)
-  %final, %final_normalized, %final_injection, %final_down, %final_up, %final_quantized = scf.for %layer = [%c0 to %layers step %c1](%current = %residual : buffer, %current_normalized = %initial_normalized : buffer, %current_injection = %initial_injection : buffer, %current_down = %initial_down : view<3481600xi8>, %current_up = %initial_up : view<3481600xi8>, %current_quantized = %initial_quantized : buffer) -> (buffer, buffer, buffer, view<3481600xi8>, view<3481600xi8>, buffer) unroll {
+  %final, %final_normalized, %final_injection, %final_down, %final_up, %final_quantized = scf.for %layer = [%c0 to %layers step %c1](%current = %residual : buffer, %current_normalized = %initial_normalized : buffer, %current_injection = %initial_injection : buffer, %current_down = %initial_down : view<[%down_bytes]xi8>, %current_up = %initial_up : view<3481600xi8>, %current_quantized = %initial_quantized : buffer) -> (buffer, buffer, buffer, view<[%down_bytes]xi8>, view<3481600xi8>, buffer) unroll {
     %has_ple = index.cmp eq, %layer, %c1 : index
-    %input, %input_normalized, %attention_injection, %attention_down, %attention_up, %input_quantized = scf.if %has_ple -> (buffer, buffer, buffer, view<3481600xi8>, view<3481600xi8>, buffer) {
+    %input, %input_normalized, %attention_injection, %attention_down, %attention_up, %input_quantized = scf.if %has_ple -> (buffer, buffer, buffer, view<[%down_bytes]xi8>, view<3481600xi8>, buffer) {
       %ple = buffer.alloca<global> align(256) %activation_bytes : buffer
       command.launch @flash_next_ple_residual[%workload_count, %layer, %token_history, %conv_history](%parameters, %epoch, %mapping, %rows, %input_tokens, %current, %state, %ple, %capture, %residual) : [index, index, offset, offset](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
       %ple_normalized = buffer.alloca<global> align(256) %activation_bytes : buffer
       %ple_quantized = buffer.alloca<global> align(256) %quantized_bytes : buffer
       %ple_injection = buffer.alloca<global> align(256) %injection_bytes : buffer
       %ple_gamma = command.parameter %parameters, "blk.{}.hc_attn_norm.weight"[%layer] : view<4x2560xf32>
-      %ple_down = command.parameter %parameters, "blk.{}.hc_attn_down.weight"[%layer] : view<3481600xi8>
+      %ple_down = command.parameter %parameters, "blk.{}.hc_attn_down.weight"[%layer] : view<[%down_bytes]xi8>
       %ple_up = command.parameter %parameters, "blk.{}.hc_attn_up.weight"[%layer] : view<3481600xi8>
       %ple_weight = command.parameter %parameters, "blk.{}.hc_attn_inject.weight"[%layer] : view<4x10240xf32>
       kernel.launch @hc_normalize_inject_int8(%epoch, %ple, %ple_gamma, %ple_normalized, %ple_weight, %ple_injection, %ple_quantized) : (buffer, buffer, view<4x2560xf32>, buffer, view<4x10240xf32>, buffer, buffer)
-      scf.yield %ple, %ple_normalized, %ple_injection, %ple_down, %ple_up, %ple_quantized : buffer, buffer, buffer, view<3481600xi8>, view<3481600xi8>, buffer
+      scf.yield %ple, %ple_normalized, %ple_injection, %ple_down, %ple_up, %ple_quantized : buffer, buffer, buffer, view<[%down_bytes]xi8>, view<3481600xi8>, buffer
     } else {
-      scf.yield %current, %current_normalized, %current_injection, %current_down, %current_up, %current_quantized : buffer, buffer, buffer, view<3481600xi8>, view<3481600xi8>, buffer
+      scf.yield %current, %current_normalized, %current_injection, %current_down, %current_up, %current_quantized : buffer, buffer, buffer, view<[%down_bytes]xi8>, view<3481600xi8>, buffer
     }
     %attention_mixed = buffer.alloca<global> align(256) %hidden_bytes : buffer
-    command.launch @flash_next_hc_mix_quantized[%attention_down, %attention_up](%epoch, %input_normalized, %input_quantized, %attention_mixed) : [view<3481600xi8>, view<3481600xi8>](buffer, buffer, buffer, buffer)
+    command.launch @flash_next_hc_mix_quantized[%down_bytes, %attention_down, %attention_up](%epoch, %input_normalized, %input_quantized, %attention_mixed) : [index, view<[%down_bytes]xi8>, view<3481600xi8>](buffer, buffer, buffer, buffer)
     %is_last = index.cmp eq, %layer, %last_layer : index
     %finish = scalar.andi %outputs_only, %is_last : i1
-    %finished, %finished_normalized, %finished_injection, %finished_down, %finished_up, %finished_quantized = scf.if %finish -> (buffer, buffer, buffer, view<3481600xi8>, view<3481600xi8>, buffer) {
+    %finished, %finished_normalized, %finished_injection, %finished_down, %finished_up, %finished_quantized = scf.if %finish -> (buffer, buffer, buffer, view<[%down_bytes]xi8>, view<3481600xi8>, buffer) {
       %ordinal = index.div %layer, %c4 : index
       %key_origin = index.scale %ordinal, %main_plane_bytes : index, offset -> offset
       %value_origin = index.add %key_origin, %value_tile_offset : offset
@@ -528,7 +568,7 @@ command.def public @flash_next_body_quant_injection(%outputs_only: i1) launch(%p
       %tail_relative = index.scale %ordinal, %tail_stride : index, offset -> offset
       %tail_origin = index.add %tail_base, %tail_relative : offset
       command.launch @flash_next_finish_output[%workload_count, %layer, %key_origin, %value_origin, %index_origin, %tail_origin](%parameters, %epoch, %mapping, %rows, %state, %input, %attention_mixed, %attention_injection, %residual, %capture, %input_tokens) : [index, index, offset, offset, offset, offset](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
-      scf.yield %residual, %input_normalized, %attention_injection, %attention_down, %attention_up, %input_quantized : buffer, buffer, buffer, view<3481600xi8>, view<3481600xi8>, buffer
+      scf.yield %residual, %input_normalized, %attention_injection, %attention_down, %attention_up, %input_quantized : buffer, buffer, buffer, view<[%down_bytes]xi8>, view<3481600xi8>, buffer
     } else {
       %projected = buffer.alloca<global> align(256) %hidden_bytes : buffer
       %ordinal = index.div %layer, %c4 : index
@@ -552,7 +592,7 @@ command.def public @flash_next_body_quant_injection(%outputs_only: i1) launch(%p
       %ffn_quantized = buffer.alloca<global> align(256) %quantized_bytes : buffer
       %ffn_injection = buffer.alloca<global> align(256) %injection_bytes : buffer
       %ffn_gamma = command.parameter %parameters, "blk.{}.hc_ffn_norm.weight"[%layer] : view<4x2560xf32>
-      %ffn_down = command.parameter %parameters, "blk.{}.hc_ffn_down.weight"[%layer] : view<3481600xi8>
+      %ffn_down = command.parameter %parameters, "blk.{}.hc_ffn_down.weight"[%layer] : view<[%down_bytes]xi8>
       %ffn_up = command.parameter %parameters, "blk.{}.hc_ffn_up.weight"[%layer] : view<3481600xi8>
       %ffn_weight = command.parameter %parameters, "blk.{}.hc_ffn_inject.weight"[%layer] : view<4x10240xf32>
       %ffn_mixed = buffer.alloca<global> align(256) %hidden_bytes : buffer
@@ -560,10 +600,10 @@ command.def public @flash_next_body_quant_injection(%outputs_only: i1) launch(%p
       // row liveness differs between the two model entry points.
       scf.if %is_last {
         kernel.launch @hc_combine_normalize_inject(%epoch, %input, %projected, %attention_injection, %ffn_gamma, %attention, %ffn_normalized, %ffn_weight, %ffn_injection) : (buffer, buffer, buffer, buffer, view<4x2560xf32>, buffer, buffer, view<4x10240xf32>, buffer)
-        command.launch @flash_next_hc_mix_normalized[%ffn_down, %ffn_up](%epoch, %ffn_normalized, %ffn_mixed) : [view<3481600xi8>, view<3481600xi8>](buffer, buffer, buffer)
+        command.launch @flash_next_hc_mix_normalized[%down_bytes, %ffn_down, %ffn_up](%epoch, %ffn_normalized, %ffn_mixed) : [index, view<[%down_bytes]xi8>, view<3481600xi8>](buffer, buffer, buffer)
       } else {
         kernel.launch @hc_combine_normalize_inject_int8(%epoch, %input, %projected, %attention_injection, %ffn_gamma, %attention, %ffn_normalized, %ffn_weight, %ffn_injection, %ffn_quantized) : (buffer, buffer, buffer, buffer, view<4x2560xf32>, buffer, buffer, view<4x10240xf32>, buffer, buffer)
-        command.launch @flash_next_hc_mix_quantized[%ffn_down, %ffn_up](%epoch, %ffn_normalized, %ffn_quantized, %ffn_mixed) : [view<3481600xi8>, view<3481600xi8>](buffer, buffer, buffer, buffer)
+        command.launch @flash_next_hc_mix_quantized[%down_bytes, %ffn_down, %ffn_up](%epoch, %ffn_normalized, %ffn_quantized, %ffn_mixed) : [index, view<[%down_bytes]xi8>, view<3481600xi8>](buffer, buffer, buffer, buffer)
       }
       %ids = buffer.alloca<global> align(256) %selection_bytes : buffer
       %weights = buffer.alloca<global> align(256) %selection_bytes : buffer
@@ -580,26 +620,26 @@ command.def public @flash_next_body_quant_injection(%outputs_only: i1) launch(%p
       }
       %before_ple = index.cmp eq, %layer, %c0 : index
       %separate = scalar.ori %before_ple, %last : i1
-      %next_normalized, %next_injection, %next_down, %next_up, %next_quantized = scf.if %separate -> (buffer, buffer, view<3481600xi8>, view<3481600xi8>, buffer) {
+      %next_normalized, %next_injection, %next_down, %next_up, %next_quantized = scf.if %separate -> (buffer, buffer, view<[%down_bytes]xi8>, view<3481600xi8>, buffer) {
         kernel.launch @hc_combine[%neural_enabled](%epoch, %attention, %branch, %ffn_injection, %output) : [i1](buffer, buffer, buffer, buffer, buffer)
         // PLE replaces this value before use; the final head gathers its own
         // rows. Neither boundary consumes an early normalized publication.
-        scf.yield %input_normalized, %attention_injection, %attention_down, %attention_up, %input_quantized : buffer, buffer, view<3481600xi8>, view<3481600xi8>, buffer
+        scf.yield %input_normalized, %attention_injection, %attention_down, %attention_up, %input_quantized : buffer, buffer, view<[%down_bytes]xi8>, view<3481600xi8>, buffer
       } else {
         %next_layer = index.add %layer, %c1 : index
         %next_gamma = command.parameter %parameters, "blk.{}.hc_attn_norm.weight"[%next_layer] : view<4x2560xf32>
         %next = buffer.alloca<global> align(256) %activation_bytes : buffer
         %quantized = buffer.alloca<global> align(256) %quantized_bytes : buffer
         %injection = buffer.alloca<global> align(256) %injection_bytes : buffer
-        %down_weight = command.parameter %parameters, "blk.{}.hc_attn_down.weight"[%next_layer] : view<3481600xi8>
+        %down_weight = command.parameter %parameters, "blk.{}.hc_attn_down.weight"[%next_layer] : view<[%down_bytes]xi8>
         %up_weight = command.parameter %parameters, "blk.{}.hc_attn_up.weight"[%next_layer] : view<3481600xi8>
         %next_weight = command.parameter %parameters, "blk.{}.hc_attn_inject.weight"[%next_layer] : view<4x10240xf32>
         kernel.launch @hc_combine_normalize_inject_int8(%epoch, %attention, %branch, %ffn_injection, %next_gamma, %output, %next, %next_weight, %injection, %quantized) : (buffer, buffer, buffer, buffer, view<4x2560xf32>, buffer, buffer, view<4x10240xf32>, buffer, buffer)
-        scf.yield %next, %injection, %down_weight, %up_weight, %quantized : buffer, buffer, view<3481600xi8>, view<3481600xi8>, buffer
+        scf.yield %next, %injection, %down_weight, %up_weight, %quantized : buffer, buffer, view<[%down_bytes]xi8>, view<3481600xi8>, buffer
       }
-      scf.yield %output, %next_normalized, %next_injection, %next_down, %next_up, %next_quantized : buffer, buffer, buffer, view<3481600xi8>, view<3481600xi8>, buffer
+      scf.yield %output, %next_normalized, %next_injection, %next_down, %next_up, %next_quantized : buffer, buffer, buffer, view<[%down_bytes]xi8>, view<3481600xi8>, buffer
     }
-    scf.yield %finished, %finished_normalized, %finished_injection, %finished_down, %finished_up, %finished_quantized : buffer, buffer, buffer, view<3481600xi8>, view<3481600xi8>, buffer
+    scf.yield %finished, %finished_normalized, %finished_injection, %finished_down, %finished_up, %finished_quantized : buffer, buffer, buffer, view<[%down_bytes]xi8>, view<3481600xi8>, buffer
   }
   command.return
 }

@@ -4,10 +4,28 @@
 
 kernel.decl @flash_next_embedding_q8_0() launch(%epoch: buffer, %ids: buffer, %weight: buffer, %residual: buffer)
 
-// The checkpoint keeps 80 Q8_0 blocks per vocabulary row. Command reflection
-// owns the immutable allocation and the loader supplies its original bytes.
+kernel.decl @flash_next_embedding_q6k() launch(%epoch: buffer, %ids: buffer, %weight: buffer, %residual: buffer)
+
+config.decl @flash_next.quant_profile : %value: index where [range(%value, 0, 1)]
+
+// The checkpoint keeps 80 Q8_0 blocks (34 B) or 10 Q6_K superblocks (210 B) per
+// vocabulary row, depending on which recipe of this architecture was used. The
+// two recipes differ only in that row encoding: dims are [2560, 248320] in both
+// and the decoded values are the same. flash_next.quant_profile selects which
+// encoding the parameter view is bound at (0 = Q8_0, 1 = Q6_K); the profile is a
+// static model.json variant key, so the unused branch never binds a view.
+//
+// 80 * 34 = 2720 bytes per Q8_0 row, 10 * 210 = 2100 per Q6_K row.
 command.def public @flash_next_embed() launch(%parameters: buffer, %span: buffer, %token_ids: buffer, %residual: buffer) {
-  %embedding = command.parameter %parameters, "token_embd.weight" : view<675430400xi8>
-  kernel.launch @flash_next_embedding_q8_0(%span, %token_ids, %embedding, %residual) : (buffer, buffer, view<675430400xi8>, buffer)
+  %profile = config.get @flash_next.quant_profile : index
+  %zero = index.constant 0 : index
+  %q6k = index.cmp ne, %profile, %zero : index
+  scf.if %q6k {
+    %embedding_q6k = command.parameter %parameters, "token_embd.weight" : view<521472000xi8>
+    kernel.launch @flash_next_embedding_q6k(%span, %token_ids, %embedding_q6k, %residual) : (buffer, buffer, view<521472000xi8>, buffer)
+  } else {
+    %embedding = command.parameter %parameters, "token_embd.weight" : view<675430400xi8>
+    kernel.launch @flash_next_embedding_q8_0(%span, %token_ids, %embedding, %residual) : (buffer, buffer, view<675430400xi8>, buffer)
+  }
   command.return
 }

@@ -12,6 +12,10 @@ func.decl @qwen38_input_token(%mixed: index, %capacity: index, %inputs: buffer, 
 
 func.decl @qwen38_input_feature(%mixed: index, %capacity: index, %inputs: buffer, %input: index) -> (offset)
 
+func.decl @ggml_q6_k_load_scale_pair(%weight: buffer, %row_origin: offset, %block: index, %group: index) -> (vector<2xf32>)
+
+func.decl @ggml_q6_k_load_codes4(%weight: buffer, %row_origin: offset, %block: index, %group: index, %packet: index) -> (vector<4xf32>)
+
 template.decl @flash_next.embedding(%streams: index, %mixed: index, %remapped: i1, %source_capacity: index, %mapping: buffer, %origins: buffer, %span: buffer, %token_ids: buffer, %weight: buffer, %residual: buffer)
 
 // Expands each selected Q8_0 row into one predictor embedding or four identical
@@ -95,6 +99,99 @@ template.def<@flash_next.embedding> device @flash_next_embedding_body(%streams: 
   template.return
 }
 
+// Q6_K checkpoint embedding. Same publication contract as the Q8_0 template
+// above; only the row stride and the block decode differ. A 2560-value row is
+// ten 210-byte superblocks (2100 bytes) instead of eighty 34-byte blocks, and a
+// superblock holds 64 four-value packets split into eight 32-value groups. The
+// eight packets of a group alternate between the group's two 16-value scales,
+// so the packet's high bit selects the entry of @ggml_q6_k_load_scale_pair.
+// Codes span -32..31 and are exact in F32, so no approximation enters here.
+template.decl @flash_next.embedding_q6k(%streams: index, %mixed: index, %remapped: i1, %source_capacity: index, %mapping: buffer, %origins: buffer, %span: buffer, %token_ids: buffer, %weight: buffer, %residual: buffer)
+
+template.def<@flash_next.embedding_q6k> device @flash_next_embedding_q6k_body(%streams: index, %mixed: index, %remapped: i1, %source_capacity: index, %mapping: buffer, %origins: buffer, %span: buffer, %token_ids: buffer, %weight: buffer, %residual: buffer) {
+  %ids_buffer, %weight_buffer, %residual_buffer = buffer.assume.noalias %token_ids, %weight, %residual : buffer, buffer, buffer
+  %tokens = config.get @flash_next.token_count : index
+  %token0 = kernel.workgroup.id<x> : index
+  %token = index.assume %token0 [lt(%token0, %tokens)] : index
+  %end = func.call @flash_next_token_count(%span, %tokens) : (buffer, index) -> (index)
+  %active = index.cmp ult, %token, %end : index
+  scf.if %active {
+    %thread0 = kernel.workitem.id<x> : index
+    %thread = index.assume %thread0 [range(%thread0, 0, 255)] : index
+    %c0 = index.constant 0 : index
+    %c1 = index.constant 1 : index
+    %c4 = index.constant 4 : index
+    %c8 = index.constant 8 : index
+    %c64 = index.constant 64 : index
+    %threads = index.constant 256 : index
+    %words = index.constant 640 : index
+    %origin = index.constant 0 : offset
+    %row_bytes = index.constant 2100 : offset
+    %output = buffer.view %residual_buffer[%origin] : buffer -> view<[%tokens]x[%streams]x2560xbf16>
+    %source_index = scf.if %remapped -> (index) {
+      %bindings = buffer.view %mapping[%origin] : buffer -> view<[%tokens]x4xi32>
+      %begin_word = view.load %bindings[%token, 2] : view<[%tokens]x4xi32> -> i32
+      %begin_value = index.cast %begin_word : i32 to index
+      %begin = index.assume %begin_value [range(%begin_value, 0, 32767), lt(%begin_value, %tokens)] : index
+      %source_map = buffer.view %origins[%origin] : buffer -> view<[%tokens]xi32>
+      %source_word = view.load %source_map[%begin] : view<[%tokens]xi32> -> i32
+      %source_begin = index.cast %source_word : i32 to index
+      %relative = index.sub %token, %begin : index
+      %value = index.add %source_begin, %relative : index
+      scf.yield %value : index
+    } else {
+      scf.yield %token : index
+    }
+    %record = index.assume %source_index [ge(%source_index, 0), lt(%source_index, %source_capacity)] : index
+    %id_i32 = func.call @qwen38_input_token(%mixed, %source_capacity, %ids_buffer, %record) : (index, index, buffer, index) -> (i32)
+    %feature_origin = func.call @qwen38_input_feature(%mixed, %source_capacity, %ids_buffer, %record) : (index, index, buffer, index) -> (offset)
+    %has_feature = index.cmp ne, %feature_origin, %origin : offset
+    %id0 = index.cast %id_i32 : i32 to index
+    %id = index.assume %id0 [range(%id0, 0, 248319)] : index
+    %row = index.scale %id, %row_bytes : index, offset -> offset
+    scf.for %word = [%thread to %words step %threads] {
+      %expanded = scf.if %has_feature -> (vector<4xf32>) {
+        %features = buffer.view %ids_buffer[%feature_origin] : buffer -> view<2560xf32>
+        %channel = index.mul %word, %c4 : index
+        %value = vector.load %features[%channel] : view<2560xf32> -> vector<4xf32>
+        scf.yield %value : vector<4xf32>
+      } else {
+        %block = index.div %word, %c64 : index
+        %packet_in_block = index.rem %word, %c64 : index
+        %group = index.div %packet_in_block, %c8 : index
+        %packet = index.rem %packet_in_block, %c8 : index
+        %scale_pair = func.call @ggml_q6_k_load_scale_pair(%weight_buffer, %row, %block, %group) : (buffer, offset, index, index) -> (vector<2xf32>)
+        %half = index.div %packet, %c4 : index
+        %scale = vector.extract %scale_pair[%half] : vector<2xf32> -> f32
+        %values = func.call @ggml_q6_k_load_codes4(%weight_buffer, %row, %block, %group, %packet) : (buffer, offset, index, index, index) -> (vector<4xf32>)
+        %scales = vector.splat %scale : vector<4xf32>
+        %expanded_q6k = vector.mulf %values, %scales : vector<4xf32>
+        scf.yield %expanded_q6k : vector<4xf32>
+      }
+      %packed = vector.fptrunc %expanded : vector<4xf32> to vector<4xbf16>
+      %channel = index.mul %word, %c4 : index
+      scf.for %stream = [%c0 to %streams step %c1] {
+        vector.store %packed, %output[%token, %stream, %channel] : vector<4xbf16>, view<[%tokens]x[%streams]x2560xbf16>
+      }
+    }
+  }
+  template.return
+}
+
+kernel.def @flash_next_embedding_q6k() {
+  %tokens = config.get @flash_next.token_count : index
+  %c1 = index.constant 1 : index
+  %threads = index.constant 256 : index
+  kernel.launch.config workgroups(%tokens, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%span: buffer, %token_ids: buffer, %weight: buffer, %residual: buffer) {
+  %streams = index.constant 4 : index
+  %mixed = config.get @runner.qwen38.mixed_inputs : index
+  %capacity = config.get @flash_next.token_count : index
+  %remapped = scalar.constant false : i1
+  template.apply<@flash_next.embedding_q6k>(%streams, %mixed, %remapped, %capacity, %span, %span, %span, %token_ids, %weight, %residual) : (index, index, i1, index, buffer, buffer, buffer, buffer, buffer, buffer)
+  kernel.return
+}
+
 kernel.def @flash_next_embedding_q8_0() {
   %tokens = config.get @flash_next.token_count : index
   %c1 = index.constant 1 : index
@@ -139,5 +236,36 @@ kernel.def @flash_next_mtp_embedding_warm() {
   %mixed = config.get @runner.qwen38.mixed_inputs : index
   %remapped = scalar.constant true : i1
   template.apply<@flash_next.embedding>(%streams, %mixed, %remapped, %source_capacity, %mapping, %origins, %span, %token_ids, %weight, %residual) : (index, index, i1, index, buffer, buffer, buffer, buffer, buffer, buffer)
+  kernel.return
+}
+
+// Q6_K predictor lookups. The predictor keeps its own table copies in the MTP
+// file, so these mirror the two kernels above against a 2100-byte row.
+kernel.def @flash_next_mtp_embedding_q6k(%neural_enabled: i1) {
+  %tokens = config.get @flash_next.token_count : index
+  %c1 = index.constant 1 : index
+  %threads = index.constant 256 : index
+  %c0_index = index.constant 0 : index
+  %active_groups = scf.select %neural_enabled, %tokens, %c0_index : index
+  kernel.launch.config workgroups(%active_groups, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%span: buffer, %token_ids: buffer, %weight: buffer, %residual: buffer) {
+  %streams = index.constant 1 : index
+  %mixed = index.constant 0 : index
+  %capacity = config.get @flash_next.token_count : index
+  %remapped = scalar.constant false : i1
+  template.apply<@flash_next.embedding_q6k>(%streams, %mixed, %remapped, %capacity, %span, %span, %span, %token_ids, %weight, %residual) : (index, index, i1, index, buffer, buffer, buffer, buffer, buffer, buffer)
+  kernel.return
+}
+
+kernel.def @flash_next_mtp_embedding_warm_q6k() {
+  %tokens = config.get @flash_next.token_count : index
+  %c1 = index.constant 1 : index
+  %threads = index.constant 256 : index
+  kernel.launch.config workgroups(%tokens, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%source_capacity: index, %span: buffer, %mapping: buffer, %origins: buffer, %token_ids: buffer, %weight: buffer, %residual: buffer) {
+  %streams = index.constant 1 : index
+  %mixed = config.get @runner.qwen38.mixed_inputs : index
+  %remapped = scalar.constant true : i1
+  template.apply<@flash_next.embedding_q6k>(%streams, %mixed, %remapped, %source_capacity, %mapping, %origins, %span, %token_ids, %weight, %residual) : (index, index, i1, index, buffer, buffer, buffer, buffer, buffer, buffer)
   kernel.return
 }

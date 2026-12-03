@@ -10,6 +10,10 @@ func.decl @flash_next_token_count(%epoch: buffer, %capacity: index) -> (index)
 
 func.decl @flash_next_q8_batch_partial(%width: index, %group_size: index, %batch_size: index, %first: index, %end: index, %row: index, %lane: index, %stride: index, %input: buffer, %weight: buffer) -> (vector<[%group_size]xf32>)
 
+func.decl @flash_next_iq4nl_batch_partial(%width: index, %group_size: index, %batch_size: index, %first: index, %end: index, %row: index, %lane: index, %stride: index, %input: buffer, %weight: buffer) -> (vector<[%group_size]xf32>)
+
+config.decl @flash_next.quant_profile : %value: index where [range(%value, 0, 1)]
+
 // One wave normalizes each residual stream. GGUF already folded 1+gamma;
 // multiplication retains that F32 value until the BF16 output publication.
 kernel.def target(@flash_next_hc_wave32) @hc_normalize(%neural_enabled: i1) {
@@ -355,7 +359,7 @@ kernel.def target(@flash_next_hc_wave32) @hc_up_mix(%neural_enabled: i1) {
   %c0_index = index.constant 0 : index
   %active_groups = scf.select %neural_enabled, %groups, %c0_index : index
   kernel.launch.config workgroups(%active_groups, %rows, %c1) workgroup_size(%threads, %c1, %c1) : index
-} launch(%span_arg: buffer, %normalized_arg: buffer, %lowrank_arg: buffer, %weight_arg: buffer, %mixed_arg: buffer) {
+} launch(%format: index, %span_arg: buffer, %normalized_arg: buffer, %lowrank_arg: buffer, %weight_arg: buffer, %mixed_arg: buffer) {
   %span, %normalized, %lowrank, %weight, %mixed = buffer.assume.noalias %span_arg, %normalized_arg, %lowrank_arg, %weight_arg, %mixed_arg : buffer, buffer, buffer, buffer, buffer
   %tokens = config.get @flash_next.token_count : index
   %token_group = kernel.workgroup.id<y> : index
@@ -378,7 +382,15 @@ kernel.def target(@flash_next_hc_wave32) @hc_up_mix(%neural_enabled: i1) {
     %stream = index.div %lane, %cluster : index
     %cluster_lane = index.rem %lane, %cluster : index
     %row = index.madd %stream, %hidden, %feature : index
-    %partial = func.call @flash_next_q8_batch_partial(%rank, %c4, %batch_size, %first, %end, %row, %cluster_lane, %cluster, %lowrank, %weight) : (index, index, index, index, index, index, index, index, buffer, buffer) -> (vector<[%c4]xf32>)
+    %c4_format = index.constant 4 : index
+    %iq4nl = index.cmp eq, %format, %c4_format : index
+    %partial = scf.if %iq4nl -> (vector<[%c4]xf32>) {
+      %iq4_partial = func.call @flash_next_iq4nl_batch_partial(%rank, %c4, %batch_size, %first, %end, %row, %cluster_lane, %cluster, %lowrank, %weight) : (index, index, index, index, index, index, index, index, buffer, buffer) -> (vector<[%c4]xf32>)
+      scf.yield %iq4_partial : vector<[%c4]xf32>
+    } else {
+      %q8_partial = func.call @flash_next_q8_batch_partial(%rank, %c4, %batch_size, %first, %end, %row, %cluster_lane, %cluster, %lowrank, %weight) : (index, index, index, index, index, index, index, index, buffer, buffer) -> (vector<[%c4]xf32>)
+      scf.yield %q8_partial : vector<[%c4]xf32>
+    }
     %dots = kernel.subgroup.reduce<addf> %partial {cluster_size = 8} : vector<[%c4]xf32>
     %c1 = scalar.constant 1.0 : f32
     %quarter = scalar.constant 0.25 : f32

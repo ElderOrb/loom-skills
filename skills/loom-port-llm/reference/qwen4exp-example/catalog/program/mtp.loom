@@ -10,7 +10,13 @@ config.decl @flash_next.token_count : %value: index where [range(%value, 1, 3276
 
 kernel.decl @flash_next_mtp_embedding(%neural_enabled: i1) launch(%span: buffer, %token_ids: buffer, %weight: buffer, %residual: buffer)
 
+kernel.decl @flash_next_mtp_embedding_q6k(%neural_enabled: i1) launch(%span: buffer, %token_ids: buffer, %weight: buffer, %residual: buffer)
+
+config.decl @flash_next.quant_profile : %value: index where [range(%value, 0, 1)]
+
 kernel.decl @flash_next_mtp_embedding_warm() launch(%source_capacity: index, %span: buffer, %mapping: buffer, %origins: buffer, %token_ids: buffer, %weight: buffer, %residual: buffer)
+
+kernel.decl @flash_next_mtp_embedding_warm_q6k() launch(%source_capacity: index, %span: buffer, %mapping: buffer, %origins: buffer, %token_ids: buffer, %weight: buffer, %residual: buffer)
 
 kernel.decl @flash_next_mtp_normalize(%neural_enabled: i1) launch(%width_value: index, %epoch: buffer, %input: buffer, %weight: buffer, %output: buffer)
 
@@ -52,13 +58,25 @@ command.def @flash_next_mtp_embed_project(%neural_enabled: i1, %remapped: i1) la
   %embedding_bytes = index.scale %tokens, %embedding_stride : index, offset -> offset
   %embedding = buffer.alloca<global> align(256) %embedding_bytes : buffer
   %normalized_embedding = buffer.alloca<global> align(256) %embedding_bytes : buffer
-  %embedding_weight = command.parameter %target_parameters, "token_embd.weight" : view<675430400xi8>
+  %embedding_profile = config.get @flash_next.quant_profile : index
+  %embedding_zero = index.constant 0 : index
+  %embedding_q6k = index.cmp ne, %embedding_profile, %embedding_zero : index
   %embedding_norm = command.parameter %parameters, "blk.48.nextn.enorm.weight" : view<2560xf32>
   %embedding_width = index.constant 2560 : index
-  scf.if %remapped {
-    kernel.launch @flash_next_mtp_embedding_warm(%tokens, %epoch, %mapping, %origins, %ids, %embedding_weight, %embedding) : (index, buffer, buffer, buffer, buffer, view<675430400xi8>, buffer)
+  scf.if %embedding_q6k {
+    %embedding_weight_q6k = command.parameter %target_parameters, "token_embd.weight" : view<521472000xi8>
+    scf.if %remapped {
+      kernel.launch @flash_next_mtp_embedding_warm_q6k(%tokens, %epoch, %mapping, %origins, %ids, %embedding_weight_q6k, %embedding) : (index, buffer, buffer, buffer, buffer, view<521472000xi8>, buffer)
+    } else {
+      kernel.launch @flash_next_mtp_embedding_q6k[%neural_enabled](%epoch, %ids, %embedding_weight_q6k, %embedding) : [i1](buffer, buffer, view<521472000xi8>, buffer)
+    }
   } else {
-    kernel.launch @flash_next_mtp_embedding[%neural_enabled](%epoch, %ids, %embedding_weight, %embedding) : [i1](buffer, buffer, view<675430400xi8>, buffer)
+    %embedding_weight = command.parameter %target_parameters, "token_embd.weight" : view<675430400xi8>
+    scf.if %remapped {
+      kernel.launch @flash_next_mtp_embedding_warm(%tokens, %epoch, %mapping, %origins, %ids, %embedding_weight, %embedding) : (index, buffer, buffer, buffer, buffer, view<675430400xi8>, buffer)
+    } else {
+      kernel.launch @flash_next_mtp_embedding[%neural_enabled](%epoch, %ids, %embedding_weight, %embedding) : [i1](buffer, buffer, view<675430400xi8>, buffer)
+    }
   }
   kernel.launch @flash_next_mtp_normalize[%neural_enabled](%embedding_width, %epoch, %embedding, %embedding_norm, %normalized_embedding) : [i1](index, buffer, buffer, view<2560xf32>, buffer)
   command.launch @flash_next_mtp_project[%neural_enabled](%parameters, %epoch, %normalized_embedding, %normalized_hidden, %residual) : [i1](buffer, buffer, buffer, buffer, buffer)

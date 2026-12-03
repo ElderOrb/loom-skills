@@ -14,17 +14,43 @@ func.decl @qwen38_packet_policy_origin(%capacity: index) -> (offset)
 
 func.decl pure @flash_next_output_capacity() -> (index)
 
+// The vocabulary projection stores the same 248320 x 2560 coefficients in
+// either Q8_0 (34-byte blocks, 675430400 bytes) or Q6_K (210-byte superblocks,
+// 521472000 bytes). Both are fully determined by the element count, so the
+// byte extent follows the profile rather than being restated per call site.
+func.def pure @flash_next_head_vocabulary_bytes() -> (index) {
+  %profile = config.get @flash_next.quant_profile : index
+  %c0 = index.constant 0 : index
+  %q8_bytes = index.constant 675430400 : index
+  %q6_bytes = index.constant 521472000 : index
+  %q6k = index.cmp ne, %profile, %c0 : index
+  %bytes = scf.if %q6k -> (index) {
+    scf.yield %q6_bytes : index
+  } else {
+    scf.yield %q8_bytes : index
+  }
+  func.return %bytes : index
+}
+
 amdgpu.target<gfx11-generic> @flash_next_head_wave32 {subgroup_size = 32}
 
 func.decl @flash_next_token_count(%epoch: buffer, %capacity: index) -> (index)
 
 func.decl @flash_next_q8_partial(%width: index, %token: index, %row: index, %lane: index, %stride: index, %input: buffer, %weight: buffer) -> (f32)
 
+func.decl @flash_next_q6k_partial(%width: index, %token: index, %row: index, %lane: index, %stride: index, %input: buffer, %weight: buffer) -> (f32)
+
+func.decl @flash_next_iq4nl_partial(%width: index, %token: index, %row: index, %lane: index, %stride: index, %input: buffer, %weight: buffer) -> (f32)
+
+func.decl @flash_next_q6k_batch_partial(%width: index, %group_size: index, %batch_size: index, %first: index, %end: index, %row: index, %lane: index, %stride: index, %input: buffer, %weight: buffer) -> (vector<[%group_size]xf32>)
+
+config.decl @flash_next.quant_profile : %value: index where [range(%value, 0, 1)]
+
 func.decl @flash_next_q8_batch_partial(%width: index, %group_size: index, %batch_size: index, %first: index, %end: index, %row: index, %lane: index, %stride: index, %input: buffer, %weight: buffer) -> (vector<[%group_size]xf32>)
 
 kernel.decl @hc_normalize(%neural_enabled: i1) launch(%span: buffer, %residual: buffer, %gamma: buffer, %normalized: buffer)
 
-kernel.decl @hc_up_mix(%neural_enabled: i1) launch(%span: buffer, %normalized: buffer, %lowrank: buffer, %weight: buffer, %mixed: buffer)
+kernel.decl @hc_up_mix(%neural_enabled: i1) launch(%format: index, %span: buffer, %normalized: buffer, %lowrank: buffer, %weight: buffer, %mixed: buffer)
 
 template.decl @sampling.categorical_excluding_f32(%columns: index, %logits: buffer, %logits_origin: offset, %excluded_id: i32, %temperature: f32, %top_p: f32, %top_k: i32, %seed: i64, %position: i64) -> (i32)
 
@@ -83,7 +109,7 @@ kernel.def target(@flash_next_head_wave32) @flash_next_head_down(%neural_enabled
   %c0_index = index.constant 0 : index
   %active_groups = scf.select %neural_enabled, %groups, %c0_index : index
   kernel.launch.config workgroups(%active_groups, %rows, %c1) workgroup_size(%threads, %c1, %c1) : index
-} launch(%epoch: buffer, %input: buffer, %weight: buffer, %output: buffer) {
+} launch(%format: index, %epoch: buffer, %input: buffer, %weight: buffer, %output: buffer) {
   %tokens = config.get @flash_next.token_count : index
   %token = kernel.workgroup.id<y> : index
   %count = func.call @flash_next_token_count(%epoch, %tokens) : (buffer, index) -> (index)
@@ -96,7 +122,23 @@ kernel.def target(@flash_next_head_wave32) @flash_next_head_down(%neural_enabled
     %row = index.madd %group, %c4, %wave : index
     %width = index.constant 10240 : index
     %stride = index.constant 32 : index
-    %part = func.call @flash_next_q8_partial(%width, %token, %row, %lane, %stride, %input, %weight) : (index, index, index, index, index, buffer, buffer) -> (f32)
+    %c4_format = index.constant 4 : index
+    %c5_format = index.constant 5 : index
+    %iq4nl = index.cmp eq, %format, %c4_format : index
+    %q6k = index.cmp eq, %format, %c5_format : index
+    %part = scf.if %iq4nl -> (f32) {
+      %iq4_part = func.call @flash_next_iq4nl_partial(%width, %token, %row, %lane, %stride, %input, %weight) : (index, index, index, index, index, buffer, buffer) -> (f32)
+      scf.yield %iq4_part : f32
+    } else {
+      %dense = scf.if %q6k -> (f32) {
+        %q6_part = func.call @flash_next_q6k_partial(%width, %token, %row, %lane, %stride, %input, %weight) : (index, index, index, index, index, buffer, buffer) -> (f32)
+        scf.yield %q6_part : f32
+      } else {
+        %q8_part = func.call @flash_next_q8_partial(%width, %token, %row, %lane, %stride, %input, %weight) : (index, index, index, index, index, buffer, buffer) -> (f32)
+        scf.yield %q8_part : f32
+      }
+      scf.yield %dense : f32
+    }
     %sum = kernel.subgroup.reduce<addf> %part : f32
     %c0 = index.constant 0 : index
     %leader = index.cmp eq, %lane, %c0 : index
@@ -151,7 +193,16 @@ kernel.def target(@flash_next_head_wave32) @flash_next_vocabulary() {
     %row = index.madd %group, %c4, %wave : index
     %width = index.constant 2560 : index
     %stride = index.constant 32 : index
-    %part = func.call @flash_next_q8_batch_partial(%width, %batch_size, %batch_size, %first, %count, %row, %lane, %stride, %input, %weight) : (index, index, index, index, index, index, index, index, buffer, buffer) -> (vector<[%batch_size]xf32>)
+    %profile = config.get @flash_next.quant_profile : index
+    %zero = index.constant 0 : index
+    %q6k = index.cmp ne, %profile, %zero : index
+    %part = scf.if %q6k -> (vector<[%batch_size]xf32>) {
+      %q6_part = func.call @flash_next_q6k_batch_partial(%width, %batch_size, %batch_size, %first, %count, %row, %lane, %stride, %input, %weight) : (index, index, index, index, index, index, index, index, buffer, buffer) -> (vector<[%batch_size]xf32>)
+      scf.yield %q6_part : vector<[%batch_size]xf32>
+    } else {
+      %q8_part = func.call @flash_next_q8_batch_partial(%width, %batch_size, %batch_size, %first, %count, %row, %lane, %stride, %input, %weight) : (index, index, index, index, index, index, index, index, buffer, buffer) -> (vector<[%batch_size]xf32>)
+      scf.yield %q8_part : vector<[%batch_size]xf32>
+    }
     %sums = kernel.subgroup.reduce<addf> %part : vector<[%batch_size]xf32>
     %c0 = index.constant 0 : index
     %leader = index.cmp eq, %lane, %c0 : index
@@ -244,20 +295,43 @@ command.def @flash_next_head_mix(%neural_enabled: i1, %predictor: index) launch(
   %lowrank = buffer.alloca<global> align(256) %rank_bytes : buffer
   %c0 = index.constant 0 : index
   %draft = index.cmp ne, %predictor, %c0 : index
-  %gamma, %down, %up = scf.if %draft -> (view<4x2560xf32>, view<3481600xi8>, view<3481600xi8>) {
-    %gamma = command.parameter %parameters, "blk.48.nextn.hc_head_norm.weight" : view<4x2560xf32>
-    %down = command.parameter %parameters, "blk.48.nextn.hc_head_down.weight" : view<3481600xi8>
-    %up = command.parameter %parameters, "blk.48.nextn.hc_head_up.weight" : view<3481600xi8>
-    scf.yield %gamma, %down, %up : view<4x2560xf32>, view<3481600xi8>, view<3481600xi8>
+  // The output hyperconnection pair is IQ4_NL in the AP recipe and Q8_0 in the
+  // UD one; the MTP head pair is Q8_0 in both. The format follows the binding,
+  // not a global profile, because both formats appear in one program.
+  %c4 = index.constant 4 : index
+  %profile = config.get @flash_next.quant_profile : index
+  %q6k = index.cmp ne, %profile, %c0 : index
+  %output_format = scf.select %q6k, %c4, %c0 : index
+  %down_format = scf.select %draft, %c0, %output_format : index
+  %up_format = scf.select %draft, %c0, %output_format : index
+  %output_iq4_bytes = index.constant 1843200 : index
+  %draft_bytes = index.constant 3481600 : index
+  %output_bytes = scf.select %q6k, %output_iq4_bytes, %draft_bytes : index
+  %hc_bytes = scf.select %draft, %draft_bytes, %output_bytes : index
+  %gamma = scf.if %draft -> (view<4x2560xf32>) {
+    %head_gamma = command.parameter %parameters, "blk.48.nextn.hc_head_norm.weight" : view<4x2560xf32>
+    scf.yield %head_gamma : view<4x2560xf32>
   } else {
-    %gamma = command.parameter %parameters, "output_hc_norm.weight" : view<4x2560xf32>
-    %down = command.parameter %parameters, "output_hc_down.weight" : view<3481600xi8>
-    %up = command.parameter %parameters, "output_hc_up.weight" : view<3481600xi8>
-    scf.yield %gamma, %down, %up : view<4x2560xf32>, view<3481600xi8>, view<3481600xi8>
+    %output_gamma = command.parameter %parameters, "output_hc_norm.weight" : view<4x2560xf32>
+    scf.yield %output_gamma : view<4x2560xf32>
+  }
+  %down = scf.if %draft -> (view<[%hc_bytes]xi8>) {
+    %head_down = command.parameter %parameters, "blk.48.nextn.hc_head_down.weight" : view<[%hc_bytes]xi8>
+    scf.yield %head_down : view<[%hc_bytes]xi8>
+  } else {
+    %output_down = command.parameter %parameters, "output_hc_down.weight" : view<[%hc_bytes]xi8>
+    scf.yield %output_down : view<[%hc_bytes]xi8>
+  }
+  %up = scf.if %draft -> (view<[%hc_bytes]xi8>) {
+    %head_up = command.parameter %parameters, "blk.48.nextn.hc_head_up.weight" : view<[%hc_bytes]xi8>
+    scf.yield %head_up : view<[%hc_bytes]xi8>
+  } else {
+    %output_up = command.parameter %parameters, "output_hc_up.weight" : view<[%hc_bytes]xi8>
+    scf.yield %output_up : view<[%hc_bytes]xi8>
   }
   kernel.launch @hc_normalize[%neural_enabled](%epoch, %residual, %gamma, %normalized) : [i1](buffer, buffer, view<4x2560xf32>, buffer)
-  kernel.launch @flash_next_head_down[%neural_enabled](%epoch, %normalized, %down, %lowrank) : [i1](buffer, buffer, view<3481600xi8>, buffer)
-  kernel.launch @hc_up_mix[%neural_enabled](%epoch, %normalized, %lowrank, %up, %hidden) : [i1](buffer, buffer, buffer, view<3481600xi8>, buffer)
+  kernel.launch @flash_next_head_down[%neural_enabled](%down_format, %epoch, %normalized, %down, %lowrank) : [i1](index, buffer, buffer, view<[%hc_bytes]xi8>, buffer)
+  kernel.launch @hc_up_mix[%neural_enabled](%up_format, %epoch, %normalized, %lowrank, %up, %hidden) : [i1](index, buffer, buffer, buffer, view<[%hc_bytes]xi8>, buffer)
   command.return
 }
 
@@ -268,8 +342,9 @@ command.def public @flash_next_head_logits(%predictor: index) launch(%parameters
   %hidden_bytes = index.scale %tokens, %hidden_stride : index, offset -> offset
   %hidden = buffer.alloca<global> align(256) %hidden_bytes : buffer
   command.launch @flash_next_head_mix[%neural_enabled, %predictor](%parameters, %epoch, %residual, %hidden) : [i1, index](buffer, buffer, buffer, buffer)
-  %head = command.parameter %vocabulary_parameters, "output.weight" : view<675430400xi8>
-  kernel.launch @flash_next_vocabulary(%epoch, %hidden, %head, %logits) : (buffer, buffer, view<675430400xi8>, buffer)
+  %vocabulary_bytes = func.call pure @flash_next_head_vocabulary_bytes() : () -> (index)
+  %head = command.parameter %vocabulary_parameters, "output.weight" : view<[%vocabulary_bytes]xi8>
+  kernel.launch @flash_next_vocabulary(%epoch, %hidden, %head, %logits) : (buffer, buffer, view<[%vocabulary_bytes]xi8>, buffer)
   command.return
 }
 
@@ -284,9 +359,10 @@ command.def public @flash_next_draft_head(%neural_enabled: i1) launch(%parameter
   %hidden = buffer.alloca<global> align(256) %hidden_bytes : buffer
   %predictor = index.constant 1 : index
   command.launch @flash_next_head_mix[%neural_enabled, %predictor](%parameters, %epoch, %residual, %hidden) : [i1, index](buffer, buffer, buffer, buffer)
-  %head = command.parameter %vocabulary_parameters, "output.weight" : view<675430400xi8>
-  kernel.launch @flash_next_draft_common_head[%neural_enabled](%epoch, %plan, %hidden, %head, %logits) : [i1](buffer, buffer, buffer, view<675430400xi8>, buffer)
-  kernel.launch @flash_next_draft_rare_head[%neural_enabled](%epoch, %plan, %carry, %hidden, %head, %logits) : [i1](buffer, buffer, buffer, buffer, view<675430400xi8>, buffer)
+  %vocabulary_bytes = func.call pure @flash_next_head_vocabulary_bytes() : () -> (index)
+  %head = command.parameter %vocabulary_parameters, "output.weight" : view<[%vocabulary_bytes]xi8>
+  kernel.launch @flash_next_draft_common_head[%neural_enabled](%epoch, %plan, %hidden, %head, %logits) : [i1](buffer, buffer, buffer, view<[%vocabulary_bytes]xi8>, buffer)
+  kernel.launch @flash_next_draft_rare_head[%neural_enabled](%epoch, %plan, %carry, %hidden, %head, %logits) : [i1](buffer, buffer, buffer, buffer, view<[%vocabulary_bytes]xi8>, buffer)
   command.return
 }
 

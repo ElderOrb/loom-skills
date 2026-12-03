@@ -118,6 +118,63 @@ func.def public inline @flash_next_q6k_dot(%width: index, %input_origin: offset,
   func.return %result : f32
 }
 
+// Consecutive tokens share one decoded 32-value group and its half-scales, so
+// a cohort of up to eight rows reads each Q6_K superblock once. The
+// accumulation shape, inactive-row handling and publication contract are the
+// Q8_0 batch walk (@flash_next_q8_batch_partial); only the 210-byte superblock
+// layout and the two-half scale split differ.
+func.def public inline @flash_next_q6k_batch_partial(%width: index, %group_size: index, %batch_size: index, %first: index, %end: index, %row: index, %lane: index, %stride: index, %input: buffer, %weight: buffer) -> (vector<[%group_size]xf32>) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %group_size_values = index.constant 32 : index
+  %groups_per_block = index.constant 8 : index
+  %superblock_bytes = index.constant 210 : offset
+  %element_bytes = index.constant 2 : offset
+  %input_group_bytes = index.constant 64 : offset
+  %groups = index.div %width, %group_size_values : index
+  %superblocks = index.div %groups, %groups_per_block : index
+  %row_bytes = index.scale %superblocks, %superblock_bytes : index, offset -> offset
+  %weight_origin = index.scale %row, %row_bytes : index, offset -> offset
+  %input_row_bytes = index.scale %width, %element_bytes : index, offset -> offset
+  %c0_vector = vector.splatf 0.0 : vector<[%group_size]xf32>
+  %result = scf.for %group = [%lane to %groups step %stride](%sums = %c0_vector : vector<[%group_size]xf32>) -> (vector<[%group_size]xf32>) {
+    %block = index.div %group, %groups_per_block : index
+    %within = index.rem %group, %groups_per_block : index
+    %codes = func.call @flash_next_q6k_load_group(%weight, %weight_origin, %block, %within) : (buffer, offset, index, index) -> (vector<32xbf16>)
+    %scales = func.call @ggml_q6_k_load_scale_pair(%weight, %weight_origin, %block, %within) : (buffer, offset, index, index) -> (vector<2xf32>)
+    %s0 = vector.extract %scales[0] : vector<2xf32> -> f32
+    %s1 = vector.extract %scales[1] : vector<2xf32> -> f32
+    %lower = vector.slice %codes[0] : vector<32xbf16> -> vector<16xbf16>
+    %upper = vector.slice %codes[16] : vector<32xbf16> -> vector<16xbf16>
+    %next_sums = scf.for %ordinal = [%c0 to %batch_size step %c1](%current = %sums : vector<[%group_size]xf32>) -> (vector<[%group_size]xf32>) unroll schedule(linear) {
+      %token = index.add %first, %ordinal : index
+      %active = index.cmp ult, %token, %end : index
+      %prior = vector.extract %current[%ordinal] : vector<[%group_size]xf32> -> f32
+      %next_scalar = scf.if %active -> (f32) {
+        %input_row_origin = index.scale %token, %input_row_bytes : index, offset -> offset
+        %input_group_origin = index.scale %group, %input_group_bytes : index, offset -> offset
+        %input_group = index.add %input_row_origin, %input_group_origin : offset
+        %dot_lo = func.call @flash_next_q6k_half_dot(%input_group, %lower, %input) : (offset, vector<16xbf16>, buffer) -> (f32)
+        %scaled_lo = scalar.mulf %dot_lo, %s0 : f32
+        %half_bytes = index.constant 32 : offset
+        %input_upper = index.add %input_group, %half_bytes : offset
+        %dot_hi = func.call @flash_next_q6k_half_dot(%input_upper, %upper, %input) : (offset, vector<16xbf16>, buffer) -> (f32)
+        %scaled_hi = scalar.mulf %dot_hi, %s1 : f32
+        %pair_sum = scalar.addf %scaled_lo, %scaled_hi : f32
+        %sum = scalar.addf %prior, %pair_sum : f32
+        scf.yield %sum : f32
+      } else {
+        scf.yield %prior : f32
+      }
+      %next = vector.insert %next_scalar into %current[%ordinal] : f32, vector<[%group_size]xf32>
+      scf.yield %next : vector<[%group_size]xf32>
+    }
+    scf.yield %next_sums : vector<[%group_size]xf32>
+  }
+  func.return %result : vector<[%group_size]xf32>
+}
+
 // Dense row-major callers derive both origins from their physical row width:
 // ten 210-byte superblocks per 2560-value row.
 func.def public inline @flash_next_q6k_partial(%width: index, %token: index, %row: index, %lane: index, %stride: index, %input: buffer, %weight: buffer) -> (f32) {
